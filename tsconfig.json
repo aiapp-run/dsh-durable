@@ -21,7 +21,9 @@
       "@aiapp-dsh/dsh-durable-cloudflare": ["packages/dsh-durable-cloudflare/src/index.ts"],
       "@aiapp-dsh/dsh-durable-cloudflare/*": ["packages/dsh-durable-cloudflare/src/*.ts"],
       "@aiapp-dsh/dsh-durable-browser": ["packages/dsh-durable-browser/src/index.ts"],
-      "@aiapp-dsh/dsh-durable-browser/*": ["packages/dsh-durable-browser/src/*.ts"]
+      "@aiapp-dsh/dsh-durable-browser/*": ["packages/dsh-durable-browser/src/*.ts"],
+      "@aiapp-dsh/dsh-durable-node": ["packages/dsh-durable-node/src/index.ts"],
+      "@aiapp-dsh/dsh-durable-node/*": ["packages/dsh-durable-node/src/*.ts"]
     }
   },
   "include": [

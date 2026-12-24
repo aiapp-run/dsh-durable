@@ -71,7 +71,7 @@ export interface DshDurableObjectRuntime {
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
   readonly clock: DurableScheduleClock;
-  hibernate(): Promise<void>;
+  hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
 
 /**
@@ -112,11 +112,13 @@ export async function createDshDurableObjectRuntime(
     await approvals.open();
 
     let hibernated = false;
-    const hibernate = async (): Promise<void> => {
+    const hibernate = async (hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> => {
       if (hibernated) return;
       hibernated = true;
       await sessionPersistence.flush();
-      await harness.confirmWakeup();
+      if (hibernateOptions?.keepWakeup === true) {
+        await harness.confirmWakeup();
+      }
       await harness.flush();
       await approvals.close();
       await ctx.fiber.dispose();

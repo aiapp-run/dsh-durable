@@ -207,6 +207,20 @@ test('ToolReplayPolicyRegistry blocks failed and throwing billing calls until re
     replay: 'never',
   });
 
+  // Reconcile via reconcileToolCall helper and verify billing call unblocks with reconciled receipt.
+  ctx.durablePolicy.reconcilers.register({
+    kind: 'billing-ledger',
+    async reconcile(operationId) {
+      return { ok: true, status: 'completed', receipt: { operationId, settled: true } };
+    },
+  });
+  const rec = await ctx.durablePolicy.reconcileToolCall('call-err-1', 'billing-ledger', 'op-bill-1');
+  assert.equal(rec.ok, true);
+  assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-err-1', 'charge_credits'), {
+    action: 'return_reconciled',
+    receipt: { operationId: 'op-bill-1', settled: true },
+  });
+
   await ctx.fiber.dispose();
   unregister();
   await backend.close();

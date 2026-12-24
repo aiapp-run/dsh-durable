@@ -1,0 +1,127 @@
+import { Context } from '@deepseek-ai/cordis';
+import { Storage } from '@deepseek-ai/dsh-storage';
+import {
+  DurableCredentials,
+  DurablePolicyService,
+  DurableScheduleClock,
+  DurableSessionPersistence,
+  DurableStorageBackend,
+  createDurableToolApprovalLedger,
+  type DurableAlarmHandle,
+  type DurableKvHandle,
+  type DurablePolicyConfig,
+  type DurableToolApprovalLedger,
+} from '@aiapp-dsh/dsh-durable-core';
+import { createNodeSqliteHandle, createNodeSqliteKvHandle, type NodeSqliteHandle } from './sqlite-handle.ts';
+
+export interface NodeDurableRuntimeOptions {
+  readonly filename?: string;
+  readonly backendName?: string;
+  readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly now?: () => number;
+}
+
+export interface NodeDurableRuntime {
+  readonly ctx: Context;
+  readonly sql: NodeSqliteHandle;
+  readonly kv: DurableKvHandle;
+  readonly backend: DurableStorageBackend;
+  readonly sessionPersistence: DurableSessionPersistence;
+  readonly credentials: DurableCredentials;
+  readonly policy: DurablePolicyService;
+  readonly approvals: DurableToolApprovalLedger;
+  readonly clock: DurableScheduleClock;
+  shutdown(): Promise<void>;
+}
+
+function createNodeAlarmHandle(onFire: () => void): DurableAlarmHandle {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    async setAlarm(scheduledTime: number | Date) {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      const targetMs = typeof scheduledTime === 'number' ? scheduledTime : scheduledTime.getTime();
+      const delayMs = Math.max(0, targetMs - Date.now());
+      timer = setTimeout(() => {
+        timer = undefined;
+        onFire();
+      }, delayMs);
+      timer.unref?.();
+    },
+    async deleteAlarm() {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+  };
+}
+
+/**
+ * Boot a complete Node.js durable runtime backed by `node:sqlite` (WAL).
+ */
+export async function createNodeDurableRuntime(
+  options: NodeDurableRuntimeOptions = {},
+): Promise<NodeDurableRuntime> {
+  const backendName = options.backendName ?? 'durable';
+  const sql = createNodeSqliteHandle(options.filename !== undefined ? { filename: options.filename } : {});
+  const kv = createNodeSqliteKvHandle(sql);
+
+  let clockRef: DurableScheduleClock | undefined;
+  const alarm = createNodeAlarmHandle(() => {
+    clockRef?.fire();
+  });
+  const clock = new DurableScheduleClock(alarm, work => {
+    void work.catch(() => undefined);
+  });
+  clockRef = clock;
+
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+
+  const backend = new DurableStorageBackend(sql);
+  const unregisterBackend = ctx.storage.backend.register(backendName, backend);
+  const sessionPersistence = new DurableSessionPersistence(ctx, sql);
+  const credentials = new DurableCredentials(ctx, kv);
+
+  await ctx.plugin(DurablePolicyService, {
+    backendName,
+    defaultRetentionMs: options.policyConfig?.defaultRetentionMs ?? 24 * 60 * 60 * 1000,
+    maxRequestIds: options.policyConfig?.maxRequestIds ?? 4096,
+    unitName: options.policyConfig?.unitName ?? 'dsh_durable_policy',
+  });
+
+  const approvals = createDurableToolApprovalLedger(
+    backend,
+    options.now !== undefined ? { now: options.now } : {},
+  );
+  await approvals.open();
+
+  let shutDown = false;
+  const shutdown = async (): Promise<void> => {
+    if (shutDown) return;
+    shutDown = true;
+    await sessionPersistence.flush();
+    await clock.flush();
+    await approvals.close();
+    await ctx.fiber.dispose();
+    unregisterBackend();
+    await backend.close();
+    sql.close();
+  };
+
+  return {
+    ctx,
+    sql,
+    kv,
+    backend,
+    sessionPersistence,
+    credentials,
+    policy: ctx.durablePolicy,
+    approvals,
+    clock,
+    shutdown,
+  };
+}

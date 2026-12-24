@@ -229,6 +229,19 @@ export class DurableSessionPersistence extends SessionPersistence {
     if (seedEvents.length > 0) {
       assertContiguous(materialized.id, seedEvents, 0);
     }
+    if (options?.parentSource) {
+      const { endSeq } = options.parentSource;
+      if (!Number.isSafeInteger(endSeq) || endSeq < 0 || endSeq > seedEvents.length) {
+        throw new RangeError(
+          `parentSource.endSeq (${String(endSeq)}) must be a non-negative safe integer <= seedEvents.length (${seedEvents.length})`,
+        );
+      }
+    }
+    if (materialized.isSeeded && inheritedEventCount > seedEvents.length) {
+      throw new RangeError(
+        `inheritedEventCount (${inheritedEventCount}) cannot exceed provided seedEvents.length (${seedEvents.length})`,
+      );
+    }
 
     if (this.writeOwners.has(materialized.id)) {
       throw new SessionAlreadyExistsError(materialized.id);

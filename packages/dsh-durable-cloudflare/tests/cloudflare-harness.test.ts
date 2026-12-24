@@ -146,7 +146,9 @@ test('Phase 3 E2E: createDshDurableObjectRuntime survives full hibernation and w
     });
 
     const approval = await rt1.approvals.issue({ v: 1, tool: 'deploy_worker' });
+    const alarmsBeforeIdleHibernate = alarms.length;
     await rt1.hibernate();
+    assert.equal(alarms.length, alarmsBeforeIdleHibernate);
     sql1.close();
 
     // 2. Wake up brand-new DO runtime #2 on the same SQLite file.
@@ -179,7 +181,9 @@ test('Phase 3 E2E: createDshDurableObjectRuntime survives full hibernation and w
     rt2.harness.onAlarm();
     assert.equal(woke, 1);
 
-    await rt2.hibernate();
+    const alarmsBeforeKeepWakeup = alarms.length;
+    await rt2.hibernate({ keepWakeup: true });
+    assert.equal(alarms.length, alarmsBeforeKeepWakeup + 1);
     sql2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

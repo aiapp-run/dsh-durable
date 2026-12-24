@@ -16,8 +16,9 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 | Package | Purpose | Target Runtime |
 | --- | --- | --- |
 | [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin, reliability state machines | Any JS/TS runtime |
-| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage` and `DshDurableObjectHarness` (SQLite + Alarm + Hibernation lifecycle) | Cloudflare Workers / Durable Objects |
-| [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks exclusive writer lock (`acquireBrowserStorageLock`) | Browser / WebWorker |
+| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage` and `createDshDurableObjectRuntime` (SQLite + Alarm + Hibernation lifecycle) | Cloudflare Workers / Durable Objects |
+| [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks exclusive writer lock (`acquireBrowserStorageLock`) & IndexedDB KV (`createIndexedDbKvHandle`) | Browser / WebWorker |
+| [`@aiapp-dsh/dsh-durable-node`](./packages/dsh-durable-node) | `createNodeSqliteHandle` (WAL `node:sqlite`), SQLite KV, and `createNodeDurableRuntime` | Node.js (>=22.5) |
 
 ## Quick Start
 

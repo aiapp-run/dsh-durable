@@ -59,7 +59,7 @@ export function scanBoundaries(repoRoot = DEFAULT_REPO_ROOT) {
     }
   }
 
-  const pkgDirs = ['dsh-durable-core', 'dsh-durable-cloudflare', 'dsh-durable-browser'];
+  const pkgDirs = ['dsh-durable-core', 'dsh-durable-cloudflare', 'dsh-durable-browser', 'dsh-durable-node'];
   let totalFiles = 0;
   for (const pkg of pkgDirs) {
     const srcDir = join(repoRoot, 'packages', pkg, 'src');

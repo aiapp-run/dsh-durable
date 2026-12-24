@@ -189,6 +189,30 @@ test('DurableSessionPersistence: seeded fork, duplicate create, not-found, and u
     () => persistence.create(makeHeader('bad-seed', { isSeeded: true })),
     /requires inheritedEventCount/,
   );
+  await assert.rejects(
+    () =>
+      persistence.create(makeHeader('bad-endseq', { isSeeded: true }), {
+        inheritedEventCount: 1 as never,
+        parentSource: {
+          sessionId: SessionId('parent-1'),
+          endSeq: 99 as never,
+          events: [makeTurnStart(0, 1)],
+        },
+      }),
+    RangeError,
+  );
+  await assert.rejects(
+    () =>
+      persistence.create(makeHeader('bad-inherited-len', { isSeeded: true }), {
+        inheritedEventCount: 5 as never,
+        parentSource: {
+          sessionId: SessionId('parent-1'),
+          endSeq: 1 as never,
+          events: [makeTurnStart(0, 1)],
+        },
+      }),
+    RangeError,
+  );
 
   // Inject a future format version row directly in SQLite and verify fail-closed SessionFormatUnsupportedError.
   sql.sql.exec(

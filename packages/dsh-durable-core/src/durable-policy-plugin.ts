@@ -453,6 +453,12 @@ export interface DurablePolicyRuntime {
   readonly requests: RequestIdempotencyStore;
   readonly toolReplay: ToolReplayPolicyRegistry;
   readonly reconcilers: ExternalOperationReconcilerRegistry;
+  reconcileToolCall(
+    callId: string,
+    kind: string,
+    operationId: string,
+    context?: unknown,
+  ): Promise<ExternalOperationReconcileResult>;
   close(): Promise<void>;
 }
 
@@ -482,10 +488,26 @@ export async function openDurablePolicyRuntime(
   toolReplay.loadFromSnapshot(snapshot.tables[TOOL_CALLS_TABLE] ?? {});
 
   const reconcilers = new ExternalOperationReconcilerRegistry();
+  const reconcileToolCall = async (
+    callId: string,
+    kind: string,
+    operationId: string,
+    context?: unknown,
+  ): Promise<ExternalOperationReconcileResult> => {
+    const res = await reconcilers.reconcile(kind, operationId, context);
+    if (res.ok && res.status === 'completed') {
+      const receipt: JsonValue = res.receipt !== undefined && isJsonValue(res.receipt)
+        ? res.receipt
+        : { reconciled: true, operationId };
+      await toolReplay.markReconciled(callId, receipt);
+    }
+    return res;
+  };
   return {
     requests,
     toolReplay,
     reconcilers,
+    reconcileToolCall,
     close: () => unit.close(),
   };
 }
@@ -569,6 +591,15 @@ export class DurablePolicyService extends Service {
 
   get reconcilers(): ExternalOperationReconcilerRegistry {
     return this.assertRuntime().reconcilers;
+  }
+
+  reconcileToolCall(
+    callId: string,
+    kind: string,
+    operationId: string,
+    context?: unknown,
+  ): Promise<ExternalOperationReconcileResult> {
+    return this.assertRuntime().reconcileToolCall(callId, kind, operationId, context);
   }
 
   protected async [Service.init](): Promise<void> {
