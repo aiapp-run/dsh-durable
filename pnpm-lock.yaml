@@ -18,13 +18,13 @@ importers:
   packages/dsh-durable-browser:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':
-        specifier: workspace:*
+        specifier: file:../dsh-durable-core
         version: link:../dsh-durable-core
 
   packages/dsh-durable-cloudflare:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':
-        specifier: workspace:*
+        specifier: file:../dsh-durable-core
         version: link:../dsh-durable-core
       '@deepseek-ai/cordis':
         specifier: ~4.2.0

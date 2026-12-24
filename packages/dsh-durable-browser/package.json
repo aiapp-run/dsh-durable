@@ -9,7 +9,7 @@
     "./storage-lock": "./src/storage-lock.ts"
   },
   "dependencies": {
-    "@aiapp-dsh/dsh-durable-core": "workspace:*"
+    "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core"
   },
   "scripts": {
     "test": "node --experimental-transform-types --test --test-concurrency=2 tests/*.test.ts"

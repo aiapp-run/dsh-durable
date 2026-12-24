@@ -24,19 +24,22 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 ```ts
 import { Context } from '@deepseek-ai/cordis'
 import {
-  DurableSessionPersistence,
-  DurableStorageBackend,
-  dshDurablePolicyPlugin,
+  applyDurableToolReplayHook,
+  openDurablePolicyRuntime,
 } from '@aiapp-dsh/dsh-durable-core'
-import { adaptCloudflareDurableStorage, DshDurableObjectHarness } from '@aiapp-dsh/dsh-durable-cloudflare'
+import {
+  adaptCloudflareDurableStorage,
+  DshDurableObjectHarness,
+} from '@aiapp-dsh/dsh-durable-cloudflare'
 
 const adapted = adaptCloudflareDurableStorage(state.storage, (p) => state.waitUntil(p))
-const harness = new DshDurableObjectHarness({ clock: adapted.clock })
+const harness = new DshDurableObjectHarness({ state, clock: adapted.clock })
 
 const ctx = new Context()
-const backend = new DurableStorageBackend(adapted.sql)
-ctx.plugin(DurableSessionPersistence, adapted.sql)
-ctx.plugin(dshDurablePolicyPlugin, { backend })
+const backend = adapted.createStorageBackend()
+const persistence = adapted.createSessionPersistence(ctx)
+const policy = await openDurablePolicyRuntime(backend)
+applyDurableToolReplayHook(ctx, policy.toolReplay)
 ```
 
 ## Verification

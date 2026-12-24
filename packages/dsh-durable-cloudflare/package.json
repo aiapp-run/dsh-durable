@@ -10,7 +10,7 @@
     "./do-harness": "./src/do-harness.ts"
   },
   "dependencies": {
-    "@aiapp-dsh/dsh-durable-core": "workspace:*",
+    "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core",
     "@deepseek-ai/cordis": "~4.2.0",
     "@deepseek-ai/dsh-session-persistence": "0.3.0-rc.2",
     "@deepseek-ai/dsh-storage": "0.3.0-rc.2"

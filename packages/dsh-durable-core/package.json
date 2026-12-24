@@ -15,8 +15,7 @@
     "./bot-persist": "./src/bot-persist.ts",
     "./tool-approval": "./src/tool-approval.ts",
     "./durable-policy-plugin": "./src/durable-policy-plugin.ts",
-    "./reliability-host": "./src/reliability-host.ts",
-    "./reliability-client": "./src/reliability-client.ts"
+    "./reliability-host": "./src/reliability-host.ts"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
