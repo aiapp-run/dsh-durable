@@ -7,7 +7,9 @@ import {
   DurableScheduleClock,
   DurableSessionPersistence,
   DurableStorageBackend,
+  createDurableHarness,
   createDurableToolApprovalLedger,
+  type DurableHarness,
   type DurablePolicyConfig,
   type DurableToolApprovalLedger,
 } from '@aiapp-dsh/dsh-durable-core';
@@ -70,6 +72,7 @@ export interface DshDurableObjectRuntime {
   readonly credentials: DurableCredentials;
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
+  readonly durableHarness: DurableHarness;
   readonly clock: DurableScheduleClock;
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
@@ -126,6 +129,13 @@ export async function createDshDurableObjectRuntime(
       await backend.close();
     };
 
+    const durableHarness = createDurableHarness({
+      sessionPersistence,
+      policy: ctx.durablePolicy,
+      approvals,
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+
     return {
       ctx,
       harness,
@@ -134,6 +144,7 @@ export async function createDshDurableObjectRuntime(
       credentials,
       policy: ctx.durablePolicy,
       approvals,
+      durableHarness,
       clock: adapted.clock,
       hibernate,
     };

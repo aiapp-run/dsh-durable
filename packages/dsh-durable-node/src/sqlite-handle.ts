@@ -100,6 +100,15 @@ export function createNodeSqliteHandle(options: NodeSqliteOptions = {}): NodeSql
 
 const KV_TABLE_RE = /^[a-z][a-z0-9_]*$/;
 
+function assertSafeKvKey(key: string): void {
+  if (typeof key !== 'string' || key.length === 0) {
+    throw new TypeError('SQLite KV key must be a non-empty string');
+  }
+  if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+    throw new TypeError(`Forbidden prototype key in SQLite KV: ${key}`);
+  }
+}
+
 /**
  * Create a {@link DurableKvHandle} persisted in a SQLite table on {@link DurableSqlHandle}.
  */
@@ -114,9 +123,7 @@ export function createNodeSqliteKvHandle(
 
   return {
     async get<T = unknown>(key: string): Promise<T | undefined> {
-      if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
-        throw new TypeError(`Forbidden prototype key in SQLite KV: ${key}`);
-      }
+      assertSafeKvKey(key);
       const row = sql.sql
         .exec<{ value_json: string }>(`SELECT value_json FROM ${tableName} WHERE key = ?`, key)
         .toArray()[0];
@@ -124,9 +131,7 @@ export function createNodeSqliteKvHandle(
       return parseSafeJson(row.value_json) as T;
     },
     async put<T>(key: string, value: T): Promise<void> {
-      if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
-        throw new TypeError(`Forbidden prototype key in SQLite KV: ${key}`);
-      }
+      assertSafeKvKey(key);
       const encoded = JSON.stringify(value);
       if (encoded === undefined) {
         throw new TypeError('SQLite KV values must be JSON-serializable');
@@ -139,9 +144,7 @@ export function createNodeSqliteKvHandle(
       await sql.sync();
     },
     async delete(key: string): Promise<boolean> {
-      if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
-        throw new TypeError(`Forbidden prototype key in SQLite KV: ${key}`);
-      }
+      assertSafeKvKey(key);
       const deleted = sql.sql
         .exec<{ key: string }>(`DELETE FROM ${tableName} WHERE key = ? RETURNING key`, key)
         .toArray();
@@ -153,9 +156,18 @@ export function createNodeSqliteKvHandle(
     },
     async list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>> {
       const prefix = options?.prefix;
-      const rows = sql.sql
-        .exec<{ key: string; value_json: string }>(`SELECT key, value_json FROM ${tableName} ORDER BY key ASC`)
-        .toArray();
+      const rows =
+        prefix !== undefined && prefix.length > 0
+          ? sql.sql
+              .exec<{ key: string; value_json: string }>(
+                `SELECT key, value_json FROM ${tableName} WHERE key >= ? AND key < ? ORDER BY key ASC`,
+                prefix,
+                `${prefix}\uffff`,
+              )
+              .toArray()
+          : sql.sql
+              .exec<{ key: string; value_json: string }>(`SELECT key, value_json FROM ${tableName} ORDER BY key ASC`)
+              .toArray();
       const out = new Map<string, T>();
       for (const row of rows) {
         if (FORBIDDEN_PROTOTYPE_KEYS.has(row.key)) continue;

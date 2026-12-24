@@ -3,27 +3,8 @@ import test from 'node:test';
 import { createBotPersistStore } from '@aiapp-dsh/dsh-durable-core';
 import { createIndexedDbKvHandle } from '../src/indexeddb-kv.ts';
 
-function createFakeIdbFactory(): IDBFactory {
+function createFakeIdbFactory(options: { abortNextPut?: boolean } = {}): IDBFactory {
   const stores = new Map<string, Map<string, unknown>>();
-
-  const makeRequest = <T>(run: () => T): IDBRequest<T> => {
-    const req = {
-      result: undefined as unknown as T,
-      error: null,
-      onsuccess: null as ((ev: Event) => void) | null,
-      onerror: null as ((ev: Event) => void) | null,
-    } as unknown as IDBRequest<T>;
-    queueMicrotask(() => {
-      try {
-        (req as unknown as { result: T }).result = run();
-        req.onsuccess?.({} as Event);
-      } catch (err) {
-        (req as unknown as { error: DOMException }).error = err as DOMException;
-        req.onerror?.({} as Event);
-      }
-    });
-    return req;
-  };
 
   return {
     open(_name: string) {
@@ -46,17 +27,62 @@ function createFakeIdbFactory(): IDBFactory {
         transaction(storeName: string) {
           const map = stores.get(storeName) ?? new Map<string, unknown>();
           stores.set(storeName, map);
-          return {
+          let pendingOps = 0;
+          let shouldAbort = false;
+
+          const tx = {
+            error: null as DOMException | null,
+            oncomplete: null as ((ev: Event) => void) | null,
+            onabort: null as ((ev: Event) => void) | null,
+            onerror: null as ((ev: Event) => void) | null,
             objectStore() {
+              const runOp = <T>(work: () => T): IDBRequest<T> => {
+                pendingOps += 1;
+                const opReq = {
+                  result: undefined as unknown as T,
+                  error: null,
+                  onsuccess: null as ((ev: Event) => void) | null,
+                  onerror: null as ((ev: Event) => void) | null,
+                } as unknown as IDBRequest<T>;
+                queueMicrotask(() => {
+                  try {
+                    (opReq as unknown as { result: T }).result = work();
+                    opReq.onsuccess?.({} as Event);
+                  } catch (err) {
+                    (opReq as unknown as { error: DOMException }).error = err as DOMException;
+                    opReq.onerror?.({} as Event);
+                  } finally {
+                    pendingOps -= 1;
+                    if (pendingOps === 0) {
+                      queueMicrotask(() => {
+                        if (shouldAbort) {
+                          (tx as { error: DOMException }).error = new DOMException('QuotaExceededError');
+                          tx.onabort?.({} as Event);
+                        } else {
+                          tx.oncomplete?.({} as Event);
+                        }
+                      });
+                    }
+                  }
+                });
+                return opReq;
+              };
+
               return {
-                get: (key: string) => makeRequest(() => map.get(key)),
-                put: (value: unknown, key: string) =>
-                  makeRequest(() => {
+                get: (key: string) => runOp(() => map.get(key)),
+                put: (value: unknown, key: string) => {
+                  if (options.abortNextPut) {
+                    options.abortNextPut = false;
+                    shouldAbort = true;
+                    return runOp(() => key);
+                  }
+                  return runOp(() => {
                     map.set(key, value);
                     return key;
-                  }),
+                  });
+                },
                 delete: (key: string) =>
-                  makeRequest(() => {
+                  runOp(() => {
                     map.delete(key);
                   }),
                 openCursor: () => {
@@ -91,6 +117,7 @@ function createFakeIdbFactory(): IDBFactory {
               } as unknown as IDBObjectStore;
             },
           } as unknown as IDBTransaction;
+          return tx;
         },
         close() {},
       } as unknown as IDBDatabase;
@@ -105,8 +132,9 @@ function createFakeIdbFactory(): IDBFactory {
   } as unknown as IDBFactory;
 }
 
-test('createIndexedDbKvHandle supports get, put, delete, prefix list, prototype guard, and BotPersistStore', async () => {
-  const kv = createIndexedDbKvHandle({ indexedDB: createFakeIdbFactory() });
+test('createIndexedDbKvHandle supports get, put, delete, prefix list, tx abort refusal, and BotPersistStore', async () => {
+  const factoryState = { abortNextPut: false };
+  const kv = createIndexedDbKvHandle({ indexedDB: createFakeIdbFactory(factoryState) });
 
   assert.equal(await kv.get('missing'), undefined);
   assert.equal(await kv.delete('missing'), false);
@@ -122,10 +150,14 @@ test('createIndexedDbKvHandle supports get, put, delete, prefix list, prototype 
   assert.equal(await kv.delete('other:k1'), true);
   assert.equal(await kv.delete('other:k1'), false);
 
+  // Transaction abort after request.onsuccess must reject honestly.
+  factoryState.abortNextPut = true;
+  await assert.rejects(() => kv.put('aborted:key', { v: 1 }), /QuotaExceededError|aborted/);
+  assert.equal(await kv.get('aborted:key'), undefined);
+
   await assert.rejects(() => kv.put('__proto__', {}), /Forbidden prototype key/);
   await assert.rejects(() => kv.get('constructor'), /Forbidden prototype key/);
 
-  // Integration with BotPersistStore
   const bots = createBotPersistStore(kv);
   const created = await bots.createBot({ subjectId: 'user-idb', botId: 'sync-bot', checkpoint: { step: 1 } });
   assert.equal(created.ok, true);

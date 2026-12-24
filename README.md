@@ -29,8 +29,9 @@ const runtime = await createDshDurableObjectRuntime({ state, storage: state.stor
 // runtime.sessionPersistence -> ctx.sessionPersistence
 // runtime.policy             -> ctx.durablePolicy (idempotency + toolReplay + reconcilers)
 // runtime.approvals          -> hibernation-safe tool approval ledger
+// runtime.durableHarness     -> submit(), subscribe(), forkSession(), recoverSession()
 // runtime.harness.onAlarm()  -> fires DurableScheduleClock timers on DO alarm()
-// await runtime.hibernate()  -> flushes sessions, confirms wakeup, closes stores cleanly
+// await runtime.hibernate()  -> flushes sessions, drains timers, closes stores cleanly
 ```
 
 ## Verification

@@ -40,6 +40,14 @@ function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
+function waitTransaction(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+  });
+}
+
 /**
  * Create a {@link DurableKvHandle} backed by browser IndexedDB.
  * Suitable for persisting `DurableCredentials`, `BotPersistStore`, and client state.
@@ -78,19 +86,24 @@ export function createIndexedDbKvHandle(options: IndexedDbKvOptions = {}): Brows
       assertSafeKey(key);
       const db = await getDb();
       const tx = db.transaction(storeName, 'readwrite');
+      const txDone = waitTransaction(tx);
       await requestToPromise(tx.objectStore(storeName).put(value, key));
+      await txDone;
     },
 
     async delete(key: string): Promise<boolean> {
       assertSafeKey(key);
       const db = await getDb();
       const tx = db.transaction(storeName, 'readwrite');
+      const txDone = waitTransaction(tx);
       const store = tx.objectStore(storeName);
       const existing: unknown = await requestToPromise(store.get(key));
       if (existing === undefined) {
+        await txDone;
         return false;
       }
       await requestToPromise(store.delete(key));
+      await txDone;
       return true;
     },
 

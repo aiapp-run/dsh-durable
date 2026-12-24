@@ -6,8 +6,10 @@ import {
   DurableScheduleClock,
   DurableSessionPersistence,
   DurableStorageBackend,
+  createDurableHarness,
   createDurableToolApprovalLedger,
   type DurableAlarmHandle,
+  type DurableHarness,
   type DurableKvHandle,
   type DurablePolicyConfig,
   type DurableToolApprovalLedger,
@@ -30,6 +32,7 @@ export interface NodeDurableRuntime {
   readonly credentials: DurableCredentials;
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
+  readonly durableHarness: DurableHarness;
   readonly clock: DurableScheduleClock;
   shutdown(): Promise<void>;
 }
@@ -69,9 +72,12 @@ export async function createNodeDurableRuntime(
   const sql = createNodeSqliteHandle(options.filename !== undefined ? { filename: options.filename } : {});
   const kv = createNodeSqliteKvHandle(sql);
 
+  let shutDown = false;
   let clockRef: DurableScheduleClock | undefined;
   const alarm = createNodeAlarmHandle(() => {
-    clockRef?.fire();
+    if (!shutDown) {
+      clockRef?.fire();
+    }
   });
   const clock = new DurableScheduleClock(alarm, work => {
     void work.catch(() => undefined);
@@ -99,10 +105,10 @@ export async function createNodeDurableRuntime(
   );
   await approvals.open();
 
-  let shutDown = false;
   const shutdown = async (): Promise<void> => {
     if (shutDown) return;
     shutDown = true;
+    await alarm.deleteAlarm();
     await sessionPersistence.flush();
     await clock.flush();
     await approvals.close();
@@ -111,6 +117,13 @@ export async function createNodeDurableRuntime(
     await backend.close();
     sql.close();
   };
+
+  const durableHarness = createDurableHarness({
+    sessionPersistence,
+    policy: ctx.durablePolicy,
+    approvals,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
 
   return {
     ctx,
@@ -121,6 +134,7 @@ export async function createNodeDurableRuntime(
     credentials,
     policy: ctx.durablePolicy,
     approvals,
+    durableHarness,
     clock,
     shutdown,
   };

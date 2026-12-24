@@ -108,3 +108,14 @@ test('Node WAL SQLite runtime survives full crash-restart recovery across all du
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Node runtime shutdown cancels pending timers cleanly without firing after shutdown', async () => {
+  const rt = await createNodeDurableRuntime();
+  let fired = 0;
+  rt.clock.createTimer(() => {
+    fired += 1;
+  }, 20);
+  await rt.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(fired, 0);
+});
