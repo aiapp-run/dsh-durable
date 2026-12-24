@@ -1,0 +1,38 @@
+# Architecture
+
+`dsh-durable` separates **durable execution semantics** (`@aiapp-dsh/dsh-durable-core`) from **host runtime bindings** (`@aiapp-dsh/dsh-durable-cloudflare`, `@aiapp-dsh/dsh-durable-browser`).
+
+## 1. Host-Agnostic Core Contracts (`contracts.ts`)
+
+`dsh-durable-core` defines four minimal structural interfaces instead of importing platform SDKs:
+
+- `DurableSqlHandle`: synchronous `sql.exec<T>(query, ...bindings).toArray()`, `transactionSync(closure)`, and async `sync()`. Matches Cloudflare DO SQLite storage and wraps `node:sqlite` or WASM SQLite cleanly.
+- `DurableKvHandle`: `get`, `put`, `delete`, `list({ prefix })`.
+- `DurableAlarmHandle`: `setAlarm(scheduledTime)` and `deleteAlarm()`.
+- `DurableLockHandle`: `release()` for exclusive writer coordination (e.g., Web Locks).
+
+## 2. `DurableSessionPersistence` (`session-persistence.ts`)
+
+Implements `@deepseek-ai/dsh-session-persistence` (`ctx.sessionPersistence`) on top of `DurableSqlHandle`:
+
+- `dsh_durable_sessions`: stores immutable `SessionHeader` JSON, `version`, `inherited_event_count`, `event_count`, `size_bytes`, monotonic `revision`, `created_at`, `updated_at`.
+- `dsh_durable_session_events`: stores `(session_id, seq)` primary-keyed `SessionEvent` JSON rows.
+- **Single-writer ownership**: only one `write` handle per `sessionId` can be active at a time (`SessionAlreadyOwnedError` on conflict); `read` handles never block or acquire write ownership.
+- **Fail-closed format & vocabulary checks**: `assertVersion` runs before decoding stored events, and `validateStoredEvents` rejects unknown non-ignorable event types.
+- **Durability barrier**: `append` writes contiguously inside `transactionSync`; `flush()` (per-handle or service-wide) awaits `storage.sync()`.
+
+## 3. Hibernation-Safe Tool Approvals (`tool-approval.ts`)
+
+`createDurableToolApprovalLedger(backend)` stores grants in a `KvUnit` (`approvals` table) with serializable UUID tokens and `expiresAt` timestamps:
+
+- Survives process restarts or Durable Object hibernation (`open()` rehydrates pending grants and expires overdue entries).
+- Enforces single-use atomic consumption (`approved -> consumed`, second `redeem` throws `already-consumed`).
+
+## 4. Idempotency & Tool Replay Safety (`durable-policy-plugin.ts`)
+
+- **`RequestIdempotencyStore`**: deduplicates external submissions by `requestId` + payload `fingerprint` (`admitted` vs `duplicate` in-flight/completed).
+- **`ToolReplayPolicyRegistry`**: maps `sideEffect` declarations to replay policies:
+  - `'read'` → `'auto'` (safe to re-run after crash)
+  - `'write'` → `'verify'` (blocks blind replay after crash until reconciled)
+  - `'destructive'` / `'billing'` → `'never'` (blocks replay after crash with `TOOL_REPLAY_BLOCKED` until explicit reconciliation receipt via `markReconciled`)
+- **`ExternalOperationReconcilerRegistry`**: extension point for app-level async jobs (e.g., rendering, remote sandboxes, billing) to register status reconcilers without coupling core to app domains.

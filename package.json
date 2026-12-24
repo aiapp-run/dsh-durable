@@ -1,0 +1,20 @@
+{
+  "name": "dsh-durable",
+  "version": "0.1.0",
+  "description": "Runtime-agnostic durable execution kernel, session persistence, idempotency, and host adapters for @deepseek-ai/dsh.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "typecheck": "tsc -p packages/dsh-durable-core/tsconfig.json --noEmit && tsc -p packages/dsh-durable-cloudflare/tsconfig.json --noEmit && tsc -p packages/dsh-durable-browser/tsconfig.json --noEmit && tsc --noEmit",
+    "test": "pnpm -r --filter './packages/*' test && node --test scripts/check-boundaries.test.mjs",
+    "check:all": "pnpm check:boundaries && pnpm typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.0",
+    "typescript": "^5.9.3"
+  }
+}

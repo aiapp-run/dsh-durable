@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  TOOL_REPLAY_BLOCKED_CODE,
+  applyDurableToolReplayHook,
+  defaultReplayPolicyForSideEffect,
+  openDurablePolicyRuntime,
+} from '../src/durable-policy-plugin.ts';
+import { DurableStorageBackend } from '../src/storage-backend.ts';
+import { createTestSqliteHandle } from './sqlite-test-handle.ts';
+
+test('RequestIdempotencyStore deduplicates retried requestIds across reopen', async () => {
+  const sql = createTestSqliteHandle();
+  const backend1 = new DurableStorageBackend(sql);
+  const runtime1 = await openDurablePolicyRuntime(backend1);
+
+  assert.deepEqual(await runtime1.requests.begin('req-1', 'hash-a'), { kind: 'admitted' });
+  await runtime1.requests.complete('req-1', { sessionId: 's1', turn: 1 });
+  await runtime1.close();
+  await backend1.close();
+
+  const backend2 = new DurableStorageBackend(sql);
+  const runtime2 = await openDurablePolicyRuntime(backend2);
+
+  assert.deepEqual(await runtime2.requests.begin('req-1', 'hash-a'), {
+    kind: 'duplicate',
+    status: 'completed',
+    result: { sessionId: 's1', turn: 1 },
+  });
+  assert.deepEqual(await runtime2.requests.begin('req-1', 'hash-other'), {
+    kind: 'conflict',
+    reason: 'fingerprint_mismatch',
+  });
+
+  await runtime2.close();
+  await backend2.close();
+  sql.close();
+});
+
+test('ToolReplayPolicyRegistry enforces sideEffect -> replay policy and blocks billing replay until reconciled', async () => {
+  assert.equal(defaultReplayPolicyForSideEffect('read'), 'auto');
+  assert.equal(defaultReplayPolicyForSideEffect('write'), 'verify');
+  assert.equal(defaultReplayPolicyForSideEffect('destructive'), 'never');
+  assert.equal(defaultReplayPolicyForSideEffect('billing'), 'never');
+
+  const sql = createTestSqliteHandle();
+  const backend1 = new DurableStorageBackend(sql);
+  const runtime1 = await openDurablePolicyRuntime(backend1);
+
+  runtime1.toolReplay.registerToolPolicy('fs_read', { sideEffect: 'read' });
+  runtime1.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+
+  // Simulate crash mid-flight on both a read tool and a billing tool.
+  assert.deepEqual(await runtime1.toolReplay.prepareExecution('call-read-1', 'fs_read'), { action: 'execute' });
+  assert.deepEqual(await runtime1.toolReplay.prepareExecution('call-bill-1', 'charge_credits'), { action: 'execute' });
+  await runtime1.close();
+  await backend1.close();
+
+  // After crash recovery:
+  const backend2 = new DurableStorageBackend(sql);
+  const runtime2 = await openDurablePolicyRuntime(backend2);
+  runtime2.toolReplay.registerToolPolicy('fs_read', { sideEffect: 'read' });
+  runtime2.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+
+  // Read tool is safe to auto-replay.
+  assert.deepEqual(await runtime2.toolReplay.prepareExecution('call-read-1', 'fs_read'), { action: 'execute' });
+
+  // Billing tool is blocked until reconciled.
+  const blocked = await runtime2.toolReplay.prepareExecution('call-bill-1', 'charge_credits');
+  assert.deepEqual(blocked, {
+    action: 'block',
+    reason: 'requires_reconciliation',
+    sideEffect: 'billing',
+    replay: 'never',
+  });
+
+  // Verify Cordis middleware hook surfaces TOOL_REPLAY_BLOCKED.
+  let registeredHandler: ((exec: never, next: () => Promise<never>) => Promise<unknown>) | undefined;
+  const dispose = applyDurableToolReplayHook(
+    {
+      on(_event: unknown, listener: unknown) {
+        registeredHandler = listener as never;
+        return () => {};
+      },
+    } as never,
+    runtime2.toolReplay,
+  );
+  assert.ok(registeredHandler);
+
+  let innerCalled = false;
+  const hookedResult = (await registeredHandler(
+    { callId: 'call-bill-1', name: 'charge_credits' } as never,
+    async () => {
+      innerCalled = true;
+      return {} as never;
+    },
+  )) as { isError: boolean; error?: { info?: { code?: string } } };
+
+  assert.equal(innerCalled, false);
+  assert.equal(hookedResult.isError, true);
+  assert.equal(hookedResult.error?.info?.code, TOOL_REPLAY_BLOCKED_CODE);
+
+  // Reconcile and re-evaluate -> returns reconciled receipt without executing body.
+  await runtime2.toolReplay.markReconciled('call-bill-1', { ledgerTxId: 'tx-99', settled: true });
+  const afterReconcile = (await registeredHandler(
+    { callId: 'call-bill-1', name: 'charge_credits' } as never,
+    async () => {
+      innerCalled = true;
+      return {} as never;
+    },
+  )) as { isError: boolean; value?: unknown };
+
+  assert.equal(innerCalled, false);
+  assert.equal(afterReconcile.isError, false);
+  assert.deepEqual(afterReconcile.value, { ledgerTxId: 'tx-99', settled: true });
+
+  dispose();
+  await runtime2.close();
+  await backend2.close();
+  sql.close();
+});
+
+test('ExternalOperationReconcilerRegistry dispatches registered reconcilers and handles unknown kinds', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const runtime = await openDurablePolicyRuntime(backend);
+
+  const unregister = runtime.reconcilers.register({
+    kind: 'comfyui',
+    async reconcile(operationId) {
+      return { ok: true, status: 'completed', receipt: { operationId, promptId: 'p-1' } };
+    },
+  });
+
+  assert.deepEqual(await runtime.reconcilers.reconcile('comfyui', 'op-1'), {
+    ok: true,
+    status: 'completed',
+    receipt: { operationId: 'op-1', promptId: 'p-1' },
+  });
+  unregister();
+  const missing = await runtime.reconcilers.reconcile('comfyui', 'op-1');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 'unknown');
+
+  await runtime.close();
+  await backend.close();
+  sql.close();
+});
