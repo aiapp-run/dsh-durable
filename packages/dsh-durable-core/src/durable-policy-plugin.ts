@@ -1,9 +1,8 @@
-import type { Context } from '@deepseek-ai/cordis';
+import { Service, type Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
+import type {} from '@deepseek-ai/dsh-storage';
 import type { ToolExecutionResult, ToolExecutionSuccess } from '@deepseek-ai/dsh-tools';
-
-type JsonValue = ToolExecutionSuccess['value'];
 import type {
   DurableToolReplayPolicy,
   DurableToolSideEffect,
@@ -12,16 +11,20 @@ import type {
 } from './contracts.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 
+type JsonValue = ToolExecutionSuccess['value'];
+
 export const name = 'dsh-durable-policy';
 export const TOOL_REPLAY_BLOCKED_CODE = 'TOOL_REPLAY_BLOCKED';
 
 export interface DurablePolicyConfig {
+  readonly backendName: string;
   readonly defaultRetentionMs: number;
   readonly maxRequestIds: number;
   readonly unitName: string;
 }
 
 export const Config: Schema<DurablePolicyConfig> = Schema.object({
+  backendName: Schema.string().default('durable'),
   defaultRetentionMs: Schema.natural().default(24 * 60 * 60 * 1000),
   maxRequestIds: Schema.natural().min(1).default(4096),
   unitName: Schema.string().default('dsh_durable_policy'),
@@ -53,6 +56,43 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return false;
   }
   return true;
+}
+
+function isJsonValue(value: unknown, seen = new Set<object>()): value is JsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object' || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.every(item => isJsonValue(item, seen));
+  }
+  if (!isPlainRecord(value)) return false;
+  return Object.getOwnPropertyNames(value).every(key => isJsonValue(Reflect.get(value, key), seen));
+}
+
+function parseStoredToolResult(raw: unknown): ToolExecutionResult | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const isError = Reflect.get(raw, 'isError');
+  const content = Reflect.get(raw, 'content');
+  if (typeof isError !== 'boolean' || !Array.isArray(content)) return undefined;
+  if (!isError) {
+    const value = Reflect.get(raw, 'value');
+    if (!isJsonValue(value)) return undefined;
+    return {
+      isError: false,
+      value,
+      content: content as ToolExecutionSuccess['content'],
+    };
+  }
+  const errorObj = Reflect.get(raw, 'error');
+  if (!isPlainRecord(errorObj)) return undefined;
+  const errorMessage = Reflect.get(errorObj, 'message');
+  if (typeof errorMessage !== 'string') return undefined;
+  return {
+    isError: true,
+    content: content as ToolExecutionSuccess['content'],
+    error: { message: errorMessage },
+  };
 }
 
 function parseStoredRequestEntry(raw: unknown): StoredRequestEntry | undefined {
@@ -121,38 +161,17 @@ export class RequestIdempotencyStore {
     const maxEntries = this.options.maxEntries ?? 4096;
 
     const existing = this.entries.get(requestId);
-    if (existing !== undefined) {
-      if (existing.createdAt + retentionMs > currentNow) {
-        if (existing.fingerprint !== fingerprint) {
-          return { kind: 'conflict', reason: 'fingerprint_mismatch' };
-        }
-        if (existing.status === 'in-flight') {
-          return { kind: 'duplicate', status: 'in-flight' };
-        }
-        if (existing.status === 'completed') {
-          return { kind: 'duplicate', status: 'completed', result: existing.result };
-        }
-        return { kind: 'duplicate', status: 'failed', errorCode: existing.errorCode ?? 'failed' };
+    if (existing !== undefined && existing.createdAt + retentionMs > currentNow) {
+      if (existing.fingerprint !== fingerprint) {
+        return { kind: 'conflict', reason: 'fingerprint_mismatch' };
       }
-    }
-
-    if (this.entries.size >= maxEntries) {
-      const expired: string[] = [];
-      for (const [id, entry] of this.entries) {
-        if (entry.createdAt + retentionMs <= currentNow) {
-          expired.push(id);
-        }
+      if (existing.status === 'in-flight') {
+        return { kind: 'duplicate', status: 'in-flight' };
       }
-      if (expired.length > 0) {
-        await this.unit.deleteRecords(REQUESTS_TABLE, expired);
-        for (const id of expired) this.entries.delete(id);
-      } else {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey !== undefined) {
-          await this.unit.deleteRecord(REQUESTS_TABLE, oldestKey);
-          this.entries.delete(oldestKey);
-        }
+      if (existing.status === 'completed') {
+        return { kind: 'duplicate', status: 'completed', result: existing.result };
       }
+      return { kind: 'duplicate', status: 'failed', errorCode: existing.errorCode ?? 'failed' };
     }
 
     const created: StoredRequestEntry = {
@@ -162,9 +181,40 @@ export class RequestIdempotencyStore {
       createdAt: currentNow,
       updatedAt: currentNow,
     };
-    await this.unit.putRecord(REQUESTS_TABLE, requestId, created);
+    // Claim synchronously BEFORE awaiting storage so concurrent begin() calls deduplicate deterministically.
     this.entries.set(requestId, created);
-    return { kind: 'admitted' };
+
+    try {
+      if (this.entries.size > maxEntries) {
+        const expired: string[] = [];
+        for (const [id, entry] of this.entries) {
+          if (id !== requestId && entry.createdAt + retentionMs <= currentNow) {
+            expired.push(id);
+          }
+        }
+        if (expired.length > 0) {
+          await this.unit.deleteRecords(REQUESTS_TABLE, expired);
+          for (const id of expired) this.entries.delete(id);
+        } else {
+          const oldestKey = this.entries.keys().next().value;
+          if (oldestKey !== undefined && oldestKey !== requestId) {
+            await this.unit.deleteRecord(REQUESTS_TABLE, oldestKey);
+            this.entries.delete(oldestKey);
+          }
+        }
+      }
+      await this.unit.putRecord(REQUESTS_TABLE, requestId, created);
+      return { kind: 'admitted' };
+    } catch (error) {
+      if (this.entries.get(requestId) === created) {
+        if (existing !== undefined) {
+          this.entries.set(requestId, existing);
+        } else {
+          this.entries.delete(requestId);
+        }
+      }
+      throw error;
+    }
   }
 
   async complete(requestId: string, result: unknown): Promise<void> {
@@ -257,8 +307,10 @@ function parseStoredToolCall(raw: unknown): StoredToolCallEntry | undefined {
   ) {
     return undefined;
   }
-  const result = Reflect.get(raw, 'result') as ToolExecutionResult | undefined;
-  const receipt = Reflect.get(raw, 'receipt') as JsonValue | undefined;
+  const rawResult = Reflect.get(raw, 'result');
+  const parsedResult = rawResult !== undefined ? parseStoredToolResult(rawResult) : undefined;
+  const rawReceipt = Reflect.get(raw, 'receipt');
+  const parsedReceipt = rawReceipt !== undefined && isJsonValue(rawReceipt) ? rawReceipt : undefined;
   return {
     callId,
     toolName,
@@ -266,14 +318,14 @@ function parseStoredToolCall(raw: unknown): StoredToolCallEntry | undefined {
     replay,
     status,
     updatedAt,
-    ...(result !== undefined ? { result } : {}),
-    ...(receipt !== undefined ? { receipt } : {}),
+    ...(parsedResult !== undefined ? { result: parsedResult } : {}),
+    ...(parsedReceipt !== undefined ? { receipt: parsedReceipt } : {}),
   };
 }
 
 /**
  * Tracks tool side-effect declarations and per-`callId` durable execution state.
- * Prevents blind re-execution of interrupted `write`, `destructive`, and `billing` tools.
+ * Prevents blind re-execution of interrupted or failed `write`, `destructive`, and `billing` tools.
  */
 export class ToolReplayPolicyRegistry {
   private readonly policies = new Map<string, { sideEffect: DurableToolSideEffect; replay: DurableToolReplayPolicy }>();
@@ -309,7 +361,7 @@ export class ToolReplayPolicyRegistry {
       if (existing.status === 'reconciled') {
         return { action: 'return_reconciled', receipt: existing.receipt ?? { reconciled: true } };
       }
-      if (existing.status === 'in-flight') {
+      if (existing.status === 'in-flight' || existing.status === 'failed') {
         if (existing.replay !== 'auto') {
           return {
             action: 'block',
@@ -329,9 +381,21 @@ export class ToolReplayPolicyRegistry {
       status: 'in-flight',
       updatedAt: Date.now(),
     };
-    await this.unit.putRecord(TOOL_CALLS_TABLE, callId, entry);
+    // Claim synchronously BEFORE awaiting storage so concurrent prepareExecution calls see in-flight state.
     this.calls.set(callId, entry);
-    return { action: 'execute' };
+    try {
+      await this.unit.putRecord(TOOL_CALLS_TABLE, callId, entry);
+      return { action: 'execute' };
+    } catch (error) {
+      if (this.calls.get(callId) === entry) {
+        if (existing !== undefined) {
+          this.calls.set(callId, existing);
+        } else {
+          this.calls.delete(callId);
+        }
+      }
+      throw error;
+    }
   }
 
   async recordResult(callId: string, result: ToolExecutionResult): Promise<void> {
@@ -427,8 +491,7 @@ export async function openDurablePolicyRuntime(
 }
 
 /**
- * Cordis plugin attaching durable tool replay-safety enforcement on `tools/execute`.
- * Expects `runtime` (or `ctx.storageBackend` in future host wiring) to be supplied or attached.
+ * Attach durable tool replay-safety enforcement on Cordis `tools/execute`.
  */
 export function applyDurableToolReplayHook(
   ctx: Pick<Context, 'on'>,
@@ -453,7 +516,7 @@ export function applyDurableToolReplayHook(
         content: [
           {
             type: 'text',
-            text: `Error: tool "${toolName}" (sideEffect=${verdict.sideEffect}, replay=${verdict.replay}) was interrupted mid-flight and cannot be auto-replayed without reconciliation.`,
+            text: `Error: tool "${toolName}" (sideEffect=${verdict.sideEffect}, replay=${verdict.replay}) was interrupted or failed and cannot be auto-replayed without reconciliation.`,
           },
         ],
         isError: true,
@@ -468,3 +531,57 @@ export function applyDurableToolReplayHook(
     return result;
   });
 }
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    durablePolicy: DurablePolicyService;
+  }
+}
+
+/**
+ * YAML-configurable Cordis Service providing `ctx.durablePolicy`
+ * (request idempotency, tool replay safety, and external operation reconcilers).
+ */
+export class DurablePolicyService extends Service {
+  static inject = ['storage'];
+  static Config: Schema<DurablePolicyConfig> = Config;
+
+  private runtime: DurablePolicyRuntime | undefined;
+
+  constructor(ctx: Context, public readonly config: DurablePolicyConfig) {
+    super(ctx, 'durablePolicy');
+  }
+
+  private assertRuntime(): DurablePolicyRuntime {
+    if (this.runtime === undefined) {
+      throw new Error('DurablePolicyService is not initialized');
+    }
+    return this.runtime;
+  }
+
+  get requests(): RequestIdempotencyStore {
+    return this.assertRuntime().requests;
+  }
+
+  get toolReplay(): ToolReplayPolicyRegistry {
+    return this.assertRuntime().toolReplay;
+  }
+
+  get reconcilers(): ExternalOperationReconcilerRegistry {
+    return this.assertRuntime().reconcilers;
+  }
+
+  protected async [Service.init](): Promise<void> {
+    const backend = this.ctx.storage.backend.get(this.config.backendName);
+    const runtime = await openDurablePolicyRuntime(backend, this.config);
+    this.runtime = runtime;
+    const disposeHook = applyDurableToolReplayHook(this.ctx, runtime.toolReplay);
+    this.ctx.effect(() => async () => {
+      disposeHook();
+      this.runtime = undefined;
+      await runtime.close();
+    }, 'dsh-durable-policy');
+  }
+}
+
+export default DurablePolicyService;

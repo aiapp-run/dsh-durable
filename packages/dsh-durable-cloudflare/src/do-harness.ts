@@ -1,5 +1,17 @@
-import type { DurableObjectState } from '@cloudflare/workers-types';
-import type { DurableScheduleClock } from '@aiapp-dsh/dsh-durable-core';
+import type { DurableObjectState, DurableObjectStorage } from '@cloudflare/workers-types';
+import { Context } from '@deepseek-ai/cordis';
+import { Storage } from '@deepseek-ai/dsh-storage';
+import {
+  DurableCredentials,
+  DurablePolicyService,
+  DurableScheduleClock,
+  DurableSessionPersistence,
+  DurableStorageBackend,
+  createDurableToolApprovalLedger,
+  type DurablePolicyConfig,
+  type DurableToolApprovalLedger,
+} from '@aiapp-dsh/dsh-durable-core';
+import { adaptCloudflareDurableStorage } from './adapters.ts';
 
 export interface DshDurableObjectHarnessOptions {
   readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'>;
@@ -40,4 +52,88 @@ export class DshDurableObjectHarness {
       await this.onFlush();
     }
   }
+}
+
+export interface DshDurableObjectRuntimeOptions {
+  readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'>;
+  readonly storage: DurableObjectStorage;
+  readonly backendName?: string;
+  readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly now?: () => number;
+}
+
+export interface DshDurableObjectRuntime {
+  readonly ctx: Context;
+  readonly harness: DshDurableObjectHarness;
+  readonly backend: DurableStorageBackend;
+  readonly sessionPersistence: DurableSessionPersistence;
+  readonly credentials: DurableCredentials;
+  readonly policy: DurablePolicyService;
+  readonly approvals: DurableToolApprovalLedger;
+  readonly clock: DurableScheduleClock;
+  hibernate(): Promise<void>;
+}
+
+/**
+ * Boot a complete Cordis-integrated Durable Object runtime over Cloudflare DO storage:
+ * Storage hub + `DurableStorageBackend` + `DurableSessionPersistence` + `DurableCredentials`
+ * + `DurablePolicyService` + `DurableToolApprovalLedger` + `DurableScheduleClock`.
+ */
+export async function createDshDurableObjectRuntime(
+  options: DshDurableObjectRuntimeOptions,
+): Promise<DshDurableObjectRuntime> {
+  const backendName = options.backendName ?? 'durable';
+  const adapted = adaptCloudflareDurableStorage(options.storage, work => options.state.waitUntil(work));
+  const harness = new DshDurableObjectHarness({
+    state: options.state,
+    clock: adapted.clock,
+  });
+
+  return harness.blockConcurrencyWhile(async () => {
+    const ctx = new Context();
+    await ctx.plugin(Storage);
+
+    const backend = adapted.createStorageBackend();
+    const unregisterBackend = ctx.storage.backend.register(backendName, backend);
+
+    const sessionPersistence = adapted.createSessionPersistence(ctx);
+    const credentials = adapted.createCredentials(ctx);
+    await ctx.plugin(DurablePolicyService, {
+      backendName,
+      defaultRetentionMs: options.policyConfig?.defaultRetentionMs ?? 24 * 60 * 60 * 1000,
+      maxRequestIds: options.policyConfig?.maxRequestIds ?? 4096,
+      unitName: options.policyConfig?.unitName ?? 'dsh_durable_policy',
+    });
+
+    const approvals = createDurableToolApprovalLedger(
+      backend,
+      options.now !== undefined ? { now: options.now } : {},
+    );
+    await approvals.open();
+
+    let hibernated = false;
+    const hibernate = async (): Promise<void> => {
+      if (hibernated) return;
+      hibernated = true;
+      await sessionPersistence.flush();
+      await harness.confirmWakeup();
+      await harness.flush();
+      await approvals.close();
+      await ctx.fiber.dispose();
+      unregisterBackend();
+      await backend.close();
+    };
+
+    return {
+      ctx,
+      harness,
+      backend,
+      sessionPersistence,
+      credentials,
+      policy: ctx.durablePolicy,
+      approvals,
+      clock: adapted.clock,
+      hibernate,
+    };
+  });
 }

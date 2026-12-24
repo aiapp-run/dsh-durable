@@ -22,24 +22,14 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 ## Quick Start
 
 ```ts
-import { Context } from '@deepseek-ai/cordis'
-import {
-  applyDurableToolReplayHook,
-  openDurablePolicyRuntime,
-} from '@aiapp-dsh/dsh-durable-core'
-import {
-  adaptCloudflareDurableStorage,
-  DshDurableObjectHarness,
-} from '@aiapp-dsh/dsh-durable-cloudflare'
+import { createDshDurableObjectRuntime } from '@aiapp-dsh/dsh-durable-cloudflare'
 
-const adapted = adaptCloudflareDurableStorage(state.storage, (p) => state.waitUntil(p))
-const harness = new DshDurableObjectHarness({ state, clock: adapted.clock })
-
-const ctx = new Context()
-const backend = adapted.createStorageBackend()
-const persistence = adapted.createSessionPersistence(ctx)
-const policy = await openDurablePolicyRuntime(backend)
-applyDurableToolReplayHook(ctx, policy.toolReplay)
+const runtime = await createDshDurableObjectRuntime({ state, storage: state.storage })
+// runtime.sessionPersistence -> ctx.sessionPersistence
+// runtime.policy             -> ctx.durablePolicy (idempotency + toolReplay + reconcilers)
+// runtime.approvals          -> hibernation-safe tool approval ledger
+// runtime.harness.onAlarm()  -> fires DurableScheduleClock timers on DO alarm()
+// await runtime.hibernate()  -> flushes sessions, confirms wakeup, closes stores cleanly
 ```
 
 ## Verification

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Context } from '@deepseek-ai/cordis';
+import { Storage } from '@deepseek-ai/dsh-storage';
 import {
+  DurablePolicyService,
   TOOL_REPLAY_BLOCKED_CODE,
   applyDurableToolReplayHook,
   defaultReplayPolicyForSideEffect,
@@ -143,6 +146,69 @@ test('ExternalOperationReconcilerRegistry dispatches registered reconcilers and 
   assert.equal(missing.status, 'unknown');
 
   await runtime.close();
+  await backend.close();
+  sql.close();
+});
+
+test('RequestIdempotencyStore concurrent begin() admits strictly one caller', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const runtime = await openDurablePolicyRuntime(backend);
+
+  const [first, second] = await Promise.all([
+    runtime.requests.begin('race-1', 'fp-1'),
+    runtime.requests.begin('race-1', 'fp-1'),
+  ]);
+  assert.deepEqual(first, { kind: 'admitted' });
+  assert.deepEqual(second, { kind: 'duplicate', status: 'in-flight' });
+
+  await runtime.close();
+  await backend.close();
+  sql.close();
+});
+
+test('ToolReplayPolicyRegistry blocks failed and throwing billing calls until reconciled, and DurablePolicyService wires Cordis', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const unregister = ctx.storage.backend.register('durable', backend);
+  await ctx.plugin(DurablePolicyService, {
+    backendName: 'durable',
+    defaultRetentionMs: 60_000,
+    maxRequestIds: 100,
+    unitName: 'dsh_durable_policy',
+  });
+
+  ctx.durablePolicy.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+  assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-err-1', 'charge_credits'), {
+    action: 'execute',
+  });
+  await ctx.durablePolicy.toolReplay.recordResult('call-err-1', {
+    isError: true,
+    content: [{ type: 'text', text: 'gateway timeout' }],
+    error: { message: 'gateway timeout' },
+  });
+  assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-err-1', 'charge_credits'), {
+    action: 'block',
+    reason: 'requires_reconciliation',
+    sideEffect: 'billing',
+    replay: 'never',
+  });
+
+  // Throwing execution leaves call in-flight and also blocks replay.
+  assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-throw-1', 'charge_credits'), {
+    action: 'execute',
+  });
+  assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-throw-1', 'charge_credits'), {
+    action: 'block',
+    reason: 'requires_reconciliation',
+    sideEffect: 'billing',
+    replay: 'never',
+  });
+
+  await ctx.fiber.dispose();
+  unregister();
   await backend.close();
   sql.close();
 });

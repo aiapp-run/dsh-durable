@@ -206,5 +206,25 @@ test('DurableSessionPersistence: seeded fork, duplicate create, not-found, and u
     1,
   );
   await assert.rejects(() => persistence.open(SessionId('future-sess'), 'read'), SessionFormatUnsupportedError);
+
+  // stat() and list() report migration-required instead of crashing on future-version rows.
+  const futureStat = await persistence.stat(SessionId('future-sess'));
+  assert.ok(futureStat);
+  assert.equal(futureStat.formatStatus, 'migration-required');
+  const allSnapshots = await persistence.list();
+  assert.equal(allSnapshots.some(s => s.header.id === SessionId('future-sess') && s.formatStatus === 'migration-required'), true);
+
+  // Cordis ctx.fiber.dispose() flushes and releases active write handles automatically.
+  const ctxManaged = new Context();
+  const managedPersistence = new DurableSessionPersistence(ctxManaged, sql);
+  const managedHandle = await managedPersistence.create(makeHeader('ctx-stop-1'));
+  await managedHandle.append([makeTurnStart(0, 1)]);
+  await ctxManaged.fiber.dispose();
+
+  const ctxNext = new Context();
+  const nextPersistence = new DurableSessionPersistence(ctxNext, sql);
+  const reopenedAfterStop = await nextPersistence.open(SessionId('ctx-stop-1'), 'write');
+  assert.equal((await reopenedAfterStop.read()).events.length, 1);
+  await reopenedAfterStop.close();
   sql.close();
 });

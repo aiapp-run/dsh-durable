@@ -364,8 +364,15 @@ export function createDurableToolApprovalLedger(
 
   let unit: KvUnit | undefined;
   let closed = false;
+  let tail: Promise<unknown> = Promise.resolve();
   const entries = new Map<string, DurableToolApprovalGrant>();
   const waiters = new Map<string, Array<(outcome: ToolApprovalOutcome) => void>>();
+
+  const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = tail.then(operation);
+    tail = result.catch(() => {});
+    return result;
+  };
 
   const assertOpen = (): KvUnit => {
     if (closed || unit === undefined) {
@@ -426,79 +433,87 @@ export function createDurableToolApprovalLedger(
       await sweepExpired(unit);
     },
 
-    async issue(request: unknown) {
-      const kv = assertOpen();
-      await sweepExpired(kv);
-      if (entries.size >= maxTracked) {
-        const expiredIds: string[] = [];
-        for (const [id, entry] of entries) {
-          if (entry.status === 'expired') expiredIds.push(id);
-        }
-        if (expiredIds.length > 0) {
-          await kv.deleteRecords(APPROVALS_TABLE, expiredIds);
-          for (const id of expiredIds) entries.delete(id);
-        }
+    issue(request: unknown) {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        await sweepExpired(kv);
         if (entries.size >= maxTracked) {
-          throw new ToolApprovalError('ledger-at-capacity', 'The approval ledger is at tracking capacity');
+          const expiredIds: string[] = [];
+          for (const [id, entry] of entries) {
+            if (entry.status === 'expired') expiredIds.push(id);
+          }
+          if (expiredIds.length > 0) {
+            await kv.deleteRecords(APPROVALS_TABLE, expiredIds);
+            for (const id of expiredIds) entries.delete(id);
+          }
+          if (entries.size >= maxTracked) {
+            throw new ToolApprovalError('ledger-at-capacity', 'The approval ledger is at tracking capacity');
+          }
         }
-      }
-      const parsed = parseToolApprovalRequest(request);
-      const id = crypto.randomUUID();
-      const token = crypto.randomUUID();
-      const createdAt = now();
-      const expiresAt = parsed.ttlMs === undefined ? null : createdAt + parsed.ttlMs;
-      const grant: DurableToolApprovalGrant = {
-        id,
-        token,
-        request: parsed,
-        status: 'pending',
-        createdAt,
-        expiresAt,
-      };
-      await kv.putRecord(APPROVALS_TABLE, id, grant);
-      entries.set(id, grant);
-      return grant;
+        const parsed = parseToolApprovalRequest(request);
+        const id = crypto.randomUUID();
+        const token = crypto.randomUUID();
+        const createdAt = now();
+        const expiresAt = parsed.ttlMs === undefined ? null : createdAt + parsed.ttlMs;
+        const grant: DurableToolApprovalGrant = {
+          id,
+          token,
+          request: parsed,
+          status: 'pending',
+          createdAt,
+          expiresAt,
+        };
+        await kv.putRecord(APPROVALS_TABLE, id, grant);
+        entries.set(id, grant);
+        return grant;
+      });
     },
 
-    async decide(id: string, token: string, decision: 'approve' | 'deny') {
-      const { kv, entry } = await entryFor(id, token);
-      const nextStatus = decision === 'approve' ? TRANSITIONS.approve[entry.status] : TRANSITIONS.deny[entry.status];
-      if (nextStatus === undefined) {
-        throw new ToolApprovalError('invalid-transition', 'The approval decision was already taken');
-      }
-      const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
-      await kv.putRecord(APPROVALS_TABLE, id, updated);
-      entries.set(id, updated);
-      notifyWaiters(id, WAIT_OUTCOMES[nextStatus]);
-      return updated;
+    decide(id: string, token: string, decision: 'approve' | 'deny') {
+      return exclusive(async () => {
+        const { kv, entry } = await entryFor(id, token);
+        const nextStatus = decision === 'approve' ? TRANSITIONS.approve[entry.status] : TRANSITIONS.deny[entry.status];
+        if (nextStatus === undefined) {
+          throw new ToolApprovalError('invalid-transition', 'The approval decision was already taken');
+        }
+        const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
+        await kv.putRecord(APPROVALS_TABLE, id, updated);
+        entries.set(id, updated);
+        notifyWaiters(id, WAIT_OUTCOMES[nextStatus]);
+        return updated;
+      });
     },
 
-    async cancel(id: string, token: string) {
-      const { kv, entry } = await entryFor(id, token);
-      const nextStatus = TRANSITIONS.cancel[entry.status];
-      if (nextStatus === undefined) {
-        throw new ToolApprovalError('invalid-transition', 'The approval is no longer pending');
-      }
-      const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
-      await kv.putRecord(APPROVALS_TABLE, id, updated);
-      entries.set(id, updated);
-      notifyWaiters(id, WAIT_OUTCOMES[nextStatus]);
-      return updated;
+    cancel(id: string, token: string) {
+      return exclusive(async () => {
+        const { kv, entry } = await entryFor(id, token);
+        const nextStatus = TRANSITIONS.cancel[entry.status];
+        if (nextStatus === undefined) {
+          throw new ToolApprovalError('invalid-transition', 'The approval is no longer pending');
+        }
+        const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
+        await kv.putRecord(APPROVALS_TABLE, id, updated);
+        entries.set(id, updated);
+        notifyWaiters(id, WAIT_OUTCOMES[nextStatus]);
+        return updated;
+      });
     },
 
-    async redeem(id: string, token: string) {
-      const { kv, entry } = await entryFor(id, token);
-      const nextStatus = TRANSITIONS.redeem[entry.status];
-      if (nextStatus === undefined) {
-        throw new ToolApprovalError(
-          entry.status === 'consumed' ? 'already-consumed' : 'not-redeemable',
-          'Only an approved, unredeemed approval can be redeemed',
-        );
-      }
-      const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
-      await kv.putRecord(APPROVALS_TABLE, id, updated);
-      entries.set(id, updated);
-      return updated;
+    redeem(id: string, token: string) {
+      return exclusive(async () => {
+        const { kv, entry } = await entryFor(id, token);
+        const nextStatus = TRANSITIONS.redeem[entry.status];
+        if (nextStatus === undefined) {
+          throw new ToolApprovalError(
+            entry.status === 'consumed' ? 'already-consumed' : 'not-redeemable',
+            'Only an approved, unredeemed approval can be redeemed',
+          );
+        }
+        const updated: DurableToolApprovalGrant = { ...entry, status: nextStatus };
+        await kv.putRecord(APPROVALS_TABLE, id, updated);
+        entries.set(id, updated);
+        return updated;
+      });
     },
 
     get(id: string) {
@@ -529,14 +544,16 @@ export function createDurableToolApprovalLedger(
       });
     },
 
-    async close() {
-      if (closed) return;
-      closed = true;
-      for (const [id] of waiters) {
-        notifyWaiters(id, { status: 'cancelled' });
-      }
-      await unit?.close();
-      unit = undefined;
+    close() {
+      return exclusive(async () => {
+        if (closed) return;
+        closed = true;
+        for (const [id] of waiters) {
+          notifyWaiters(id, { status: 'cancelled' });
+        }
+        await unit?.close();
+        unit = undefined;
+      });
     },
   };
 }

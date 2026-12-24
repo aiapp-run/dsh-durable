@@ -35,4 +35,5 @@ Implements `@deepseek-ai/dsh-session-persistence` (`ctx.sessionPersistence`) on 
   - `'read'` → `'auto'` (safe to re-run after crash)
   - `'write'` → `'verify'` (blocks blind replay after crash until reconciled)
   - `'destructive'` / `'billing'` → `'never'` (blocks replay after crash with `TOOL_REPLAY_BLOCKED` until explicit reconciliation receipt via `markReconciled`)
-- **`ExternalOperationReconcilerRegistry`**: extension point for app-level async jobs (e.g., rendering, remote sandboxes, billing) to register status reconcilers without coupling core to app domains.
+- **`DurablePolicyService`** (`ctx.durablePolicy`): YAML-configurable Cordis `Service` (`static inject = ['storage']`) that mounts `RequestIdempotencyStore`, `ToolReplayPolicyRegistry`, and `ExternalOperationReconcilerRegistry`, attaches `tools/execute` replay protection, and closes cleanly on `ctx.stop()`.
+- **`createDshDurableObjectRuntime`** (`@aiapp-dsh/dsh-durable-cloudflare`): composes `Storage`, `DurableStorageBackend`, `DurableSessionPersistence`, `DurableCredentials`, `DurablePolicyService`, `DurableToolApprovalLedger`, and `DurableScheduleClock` inside `blockConcurrencyWhile` with a single `hibernate()` teardown barrier.

@@ -1,6 +1,6 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
-import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session';
-import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
+import type { SessionEvent, SessionHeader, SessionId as SessionIdType, SessionOrigin } from '@deepseek-ai/dsh-session';
 import {
   SessionAlreadyExistsError,
   SessionAlreadyOwnedError,
@@ -55,7 +55,14 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   signal?.throwIfAborted();
 }
 
-function parseSessionHeader(id: SessionId, rawJson: string): SessionHeader {
+function parseOrigin(raw: unknown): SessionOrigin | undefined {
+  if (raw === 'subagent' || raw === 'side' || raw === 'rewind') {
+    return raw;
+  }
+  return undefined;
+}
+
+function parseHeaderFields(id: SessionIdType, rawJson: string): { readonly header: SessionHeader; readonly storedVersion: number } {
   let parsed: unknown;
   try {
     parsed = parseSafeJson(rawJson);
@@ -69,9 +76,9 @@ function parseSessionHeader(id: SessionId, rawJson: string): SessionHeader {
   }
   const versionRaw: unknown = Reflect.get(parsed, 'version');
   const idRaw: unknown = Reflect.get(parsed, 'id');
-  if (typeof versionRaw !== 'number' || !Number.isSafeInteger(versionRaw)) {
+  if (typeof versionRaw !== 'number' || !Number.isSafeInteger(versionRaw) || versionRaw < 0) {
     throw new SessionPersistenceCorruptionError(`stored session "${id}" header has invalid version`, {
-      cause: new TypeError('header.version must be a safe integer'),
+      cause: new TypeError('header.version must be a non-negative safe integer'),
     });
   }
   if (typeof idRaw !== 'string' || idRaw.length === 0) {
@@ -79,48 +86,58 @@ function parseSessionHeader(id: SessionId, rawJson: string): SessionHeader {
       cause: new TypeError('header.id must be a non-empty string'),
     });
   }
-  // Check version BEFORE full schema validation so future formats fail with SessionFormatUnsupportedError.
-  assertVersion({ id: idRaw as SessionId, version: versionRaw });
+  const parsedId = SessionId(idRaw);
   const createdAtRaw: unknown = Reflect.get(parsed, 'createdAt');
   const isSeededRaw: unknown = Reflect.get(parsed, 'isSeeded');
-  if (
-    typeof createdAtRaw !== 'number' ||
-    !Number.isSafeInteger(createdAtRaw) ||
-    createdAtRaw < 0 ||
-    typeof isSeededRaw !== 'boolean'
-  ) {
-    throw new SessionPersistenceCorruptionError(`stored session "${id}" header failed metadata validation`, {
-      cause: new TypeError('header missing valid createdAt or isSeeded'),
-    });
+  const createdAt = typeof createdAtRaw === 'number' && Number.isSafeInteger(createdAtRaw) && createdAtRaw >= 0 ? createdAtRaw : 0;
+  const isSeeded = typeof isSeededRaw === 'boolean' ? isSeededRaw : false;
+
+  if (versionRaw === SESSION_FORMAT_VERSION) {
+    if (
+      typeof createdAtRaw !== 'number' ||
+      !Number.isSafeInteger(createdAtRaw) ||
+      createdAtRaw < 0 ||
+      typeof isSeededRaw !== 'boolean'
+    ) {
+      throw new SessionPersistenceCorruptionError(`stored session "${id}" header failed metadata validation`, {
+        cause: new TypeError('header missing valid createdAt or isSeeded'),
+      });
+    }
   }
+
+  const cwdRaw: unknown = Reflect.get(parsed, 'cwd');
+  const parentRaw: unknown = Reflect.get(parsed, 'parentSession');
+  const originParsed = parseOrigin(Reflect.get(parsed, 'origin'));
+  const depthRaw: unknown = Reflect.get(parsed, 'delegationDepth');
+  const presetRaw: unknown = Reflect.get(parsed, 'agentPreset');
+
   const header: SessionHeader = {
     version: SESSION_FORMAT_VERSION,
-    id: idRaw as SessionId,
-    createdAt: createdAtRaw,
-    isSeeded: isSeededRaw,
-    ...(typeof Reflect.get(parsed, 'cwd') === 'string' ? { cwd: Reflect.get(parsed, 'cwd') as string } : {}),
-    ...(typeof Reflect.get(parsed, 'parentSession') === 'string'
-      ? { parentSession: Reflect.get(parsed, 'parentSession') as SessionId }
-      : {}),
-    ...(typeof Reflect.get(parsed, 'origin') === 'string'
-      ? { origin: Reflect.get(parsed, 'origin') as SessionHeader['origin'] }
-      : {}),
-    ...(typeof Reflect.get(parsed, 'delegationDepth') === 'number'
-      ? { delegationDepth: Reflect.get(parsed, 'delegationDepth') as number }
-      : {}),
-    ...(typeof Reflect.get(parsed, 'agentPreset') === 'string'
-      ? { agentPreset: Reflect.get(parsed, 'agentPreset') as string }
-      : {}),
+    id: parsedId,
+    createdAt,
+    isSeeded,
+    ...(typeof cwdRaw === 'string' ? { cwd: cwdRaw } : {}),
+    ...(typeof parentRaw === 'string' && parentRaw.length > 0 ? { parentSession: SessionId(parentRaw) } : {}),
+    ...(originParsed !== undefined ? { origin: originParsed } : {}),
+    ...(typeof depthRaw === 'number' && Number.isSafeInteger(depthRaw) && depthRaw >= 0 ? { delegationDepth: depthRaw } : {}),
+    ...(typeof presetRaw === 'string' ? { agentPreset: presetRaw } : {}),
   };
   assertStoredId(id, header);
+  return { header, storedVersion: versionRaw };
+}
+
+function parseHeaderForOpen(id: SessionIdType, rawJson: string): SessionHeader {
+  const { header, storedVersion } = parseHeaderFields(id, rawJson);
+  // Check version BEFORE decoding events so future formats fail with SessionFormatUnsupportedError.
+  assertVersion({ id: header.id, version: storedVersion });
   return header;
 }
 
 function toSnapshot(instanceId: string, row: SessionRow): SessionPersistenceSnapshot {
-  const header = parseSessionHeader(row.id as SessionId, row.header_json);
+  const { header, storedVersion } = parseHeaderFields(SessionId(row.id), row.header_json);
   return {
     header,
-    formatStatus: row.version === SESSION_FORMAT_VERSION ? 'current' : 'migration-required',
+    formatStatus: storedVersion === SESSION_FORMAT_VERSION ? 'current' : 'migration-required',
     revision: SessionPersistenceRevision(`${instanceId}:${row.id}:${row.revision}`),
     eventCount: row.event_count,
     sizeBytes: row.size_bytes,
@@ -159,6 +176,15 @@ export class DurableSessionPersistence extends SessionPersistence {
         PRIMARY KEY (session_id, seq)
       )`,
     );
+    ctx.effect(() => async () => {
+      await this.disposeAllHandles();
+    }, 'dsh-durable-session-persistence');
+  }
+
+  private async disposeAllHandles(): Promise<void> {
+    const handles = [...this.activeWriteHandles.values()];
+    if (handles.length === 0) return;
+    await Promise.allSettled(handles.map(handle => handle.close()));
   }
 
   private createHandle(
@@ -276,7 +302,7 @@ export class DurableSessionPersistence extends SessionPersistence {
       });
     }
     assertVersion({ id, version: row.version });
-    const header = parseSessionHeader(id, row.header_json);
+    const header = parseHeaderForOpen(id, row.header_json);
     const inheritedEventCount = SessionLogOffset(row.inherited_event_count);
 
     if (access === 'read') {

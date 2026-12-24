@@ -13,7 +13,16 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": false,
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@aiapp-dsh/dsh-durable-core": ["packages/dsh-durable-core/src/index.ts"],
+      "@aiapp-dsh/dsh-durable-core/*": ["packages/dsh-durable-core/src/*.ts"],
+      "@aiapp-dsh/dsh-durable-cloudflare": ["packages/dsh-durable-cloudflare/src/index.ts"],
+      "@aiapp-dsh/dsh-durable-cloudflare/*": ["packages/dsh-durable-cloudflare/src/*.ts"],
+      "@aiapp-dsh/dsh-durable-browser": ["packages/dsh-durable-browser/src/index.ts"],
+      "@aiapp-dsh/dsh-durable-browser/*": ["packages/dsh-durable-browser/src/*.ts"]
+    }
   },
   "include": [
     "packages/*/tests/**/*.ts"

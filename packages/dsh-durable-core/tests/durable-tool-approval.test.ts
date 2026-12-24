@@ -55,6 +55,19 @@ test('DurableToolApprovalLedger survives close/reopen hibernation and expires ov
     (err: unknown) => err instanceof ToolApprovalError && err.reason === 'already-consumed',
   );
 
+  // Concurrent redeem() calls on the same approved grant: strictly one succeeds.
+  const grant3 = await ledger2.issue({ v: 1, tool: 'concurrent_op' });
+  await ledger2.decide(grant3.id, grant3.token, 'approve');
+  const [r1, r2] = await Promise.allSettled([
+    ledger2.redeem(grant3.id, grant3.token),
+    ledger2.redeem(grant3.id, grant3.token),
+  ]);
+  const fulfilled = [r1, r2].filter(r => r.status === 'fulfilled');
+  const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.ok(rejected[0]?.reason instanceof ToolApprovalError && rejected[0].reason.reason === 'already-consumed');
+
   await ledger2.close();
   await backend2.close();
   sql.close();
