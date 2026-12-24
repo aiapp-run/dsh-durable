@@ -4,10 +4,22 @@
   "description": "Cloudflare Durable Objects storage, alarm, and hibernation harness adapters for @aiapp-dsh/dsh-durable-core.",
   "type": "module",
   "private": true,
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./adapters": "./src/adapters.ts",
-    "./do-harness": "./src/do-harness.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "default": "./dist/adapters.js"
+    },
+    "./do-harness": {
+      "types": "./dist/do-harness.d.ts",
+      "default": "./dist/do-harness.js"
+    }
   },
   "dependencies": {
     "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core",
@@ -19,6 +31,7 @@
     "@cloudflare/workers-types": "^4.20250414.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "test": "node --experimental-transform-types --test --test-concurrency=2 tests/*.test.ts"
   }
 }

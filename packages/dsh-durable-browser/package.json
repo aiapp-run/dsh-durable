@@ -4,14 +4,24 @@
   "description": "Browser Web Locks and client-side durability helpers for @aiapp-dsh/dsh-durable-core.",
   "type": "module",
   "private": true,
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./storage-lock": "./src/storage-lock.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./storage-lock": {
+      "types": "./dist/storage-lock.d.ts",
+      "default": "./dist/storage-lock.js"
+    }
   },
   "dependencies": {
     "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "test": "node --experimental-transform-types --test --test-concurrency=2 tests/*.test.ts"
   }
 }

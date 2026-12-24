@@ -9,9 +9,10 @@
   },
   "scripts": {
     "check:boundaries": "node scripts/check-boundaries.mjs",
+    "build": "pnpm -r --filter './packages/*' build",
     "typecheck": "tsc -p packages/dsh-durable-core/tsconfig.json --noEmit && tsc -p packages/dsh-durable-cloudflare/tsconfig.json --noEmit && tsc -p packages/dsh-durable-browser/tsconfig.json --noEmit && tsc --noEmit",
     "test": "pnpm -r --filter './packages/*' test && node --test scripts/check-boundaries.test.mjs",
-    "check:all": "pnpm check:boundaries && pnpm typecheck && pnpm test"
+    "check:all": "pnpm check:boundaries && pnpm build && pnpm typecheck && pnpm test"
   },
   "devDependencies": {
     "@types/node": "^25.0.0",

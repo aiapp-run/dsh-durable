@@ -4,18 +4,54 @@
   "description": "Runtime-agnostic durable contracts, SQLite SessionPersistence, KV/Alarm/Approval stores, and replay-safety Cordis plugin for @deepseek-ai/dsh.",
   "type": "module",
   "private": true,
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./contracts": "./src/contracts.ts",
-    "./payload-scan": "./src/payload-scan.ts",
-    "./storage-backend": "./src/storage-backend.ts",
-    "./session-persistence": "./src/session-persistence.ts",
-    "./schedule-clock": "./src/schedule-clock.ts",
-    "./credentials": "./src/credentials.ts",
-    "./bot-persist": "./src/bot-persist.ts",
-    "./tool-approval": "./src/tool-approval.ts",
-    "./durable-policy-plugin": "./src/durable-policy-plugin.ts",
-    "./reliability-host": "./src/reliability-host.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./payload-scan": {
+      "types": "./dist/payload-scan.d.ts",
+      "default": "./dist/payload-scan.js"
+    },
+    "./storage-backend": {
+      "types": "./dist/storage-backend.d.ts",
+      "default": "./dist/storage-backend.js"
+    },
+    "./session-persistence": {
+      "types": "./dist/session-persistence.d.ts",
+      "default": "./dist/session-persistence.js"
+    },
+    "./schedule-clock": {
+      "types": "./dist/schedule-clock.d.ts",
+      "default": "./dist/schedule-clock.js"
+    },
+    "./credentials": {
+      "types": "./dist/credentials.d.ts",
+      "default": "./dist/credentials.js"
+    },
+    "./bot-persist": {
+      "types": "./dist/bot-persist.d.ts",
+      "default": "./dist/bot-persist.js"
+    },
+    "./tool-approval": {
+      "types": "./dist/tool-approval.d.ts",
+      "default": "./dist/tool-approval.js"
+    },
+    "./durable-policy-plugin": {
+      "types": "./dist/durable-policy-plugin.d.ts",
+      "default": "./dist/durable-policy-plugin.js"
+    },
+    "./reliability-host": {
+      "types": "./dist/reliability-host.d.ts",
+      "default": "./dist/reliability-host.js"
+    }
   },
   "dependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
@@ -27,6 +63,7 @@
     "@deepseek-ai/schemastery": "~3.20.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "test": "node --experimental-transform-types --test --test-concurrency=2 tests/*.test.ts"
   }
 }
