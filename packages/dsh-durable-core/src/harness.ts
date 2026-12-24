@@ -207,6 +207,11 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
       try {
         sourceHeader = readHandle.header;
         const slice = await readHandle.read(0, input.atSeq);
+        if (input.atSeq !== undefined && input.atSeq > slice.events.length) {
+          throw new RangeError(
+            `forkSession atSeq (${input.atSeq}) exceeds source session event count (${slice.events.length})`,
+          );
+        }
         baseEvents = slice.events;
       } finally {
         await readHandle.close();
@@ -254,15 +259,25 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
         const repairClosers = buildOpenTurnClosers(readBack.events, { kind: 'interrupted' });
         const interruptedToolCalls = repairClosers.filter(event => event.type === 'tool/result').length;
 
+        let repairPromise: Promise<void> | undefined;
+        let applied = false;
+
         const applyRepair = async (): Promise<void> => {
-          if (repairClosers.length === 0) return;
-          await handle.append(repairClosers);
-          await handle.flush();
-          emit({
-            kind: 'session_recovered',
-            sessionId,
-            repairedToolCalls: interruptedToolCalls,
+          if (applied || repairClosers.length === 0) return;
+          if (repairPromise !== undefined) return repairPromise;
+          repairPromise = (async () => {
+            await handle.append(repairClosers);
+            await handle.flush();
+            applied = true;
+            emit({
+              kind: 'session_recovered',
+              sessionId,
+              repairedToolCalls: interruptedToolCalls,
+            });
+          })().finally(() => {
+            repairPromise = undefined;
           });
+          return repairPromise;
         };
 
         return {

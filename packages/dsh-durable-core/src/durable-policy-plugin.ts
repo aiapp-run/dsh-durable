@@ -196,10 +196,24 @@ export class RequestIdempotencyStore {
           await this.unit.deleteRecords(REQUESTS_TABLE, expired);
           for (const id of expired) this.entries.delete(id);
         } else {
-          const oldestKey = this.entries.keys().next().value;
-          if (oldestKey !== undefined && oldestKey !== requestId) {
-            await this.unit.deleteRecord(REQUESTS_TABLE, oldestKey);
-            this.entries.delete(oldestKey);
+          let evictKey: string | undefined;
+          for (const [id, entry] of this.entries) {
+            if (id !== requestId && entry.status !== 'in-flight') {
+              evictKey = id;
+              break;
+            }
+          }
+          if (evictKey === undefined) {
+            for (const id of this.entries.keys()) {
+              if (id !== requestId) {
+                evictKey = id;
+                break;
+              }
+            }
+          }
+          if (evictKey !== undefined) {
+            await this.unit.deleteRecord(REQUESTS_TABLE, evictKey);
+            this.entries.delete(evictKey);
           }
         }
       }
@@ -352,6 +366,9 @@ export class ToolReplayPolicyRegistry {
   }
 
   async prepareExecution(callId: string, toolName: string): Promise<ToolReplayEvaluation> {
+    if (!callId) {
+      throw new TypeError('callId must be a non-empty string');
+    }
     const policy = this.getToolPolicy(toolName);
     const existing = this.calls.get(callId);
     if (existing !== undefined) {

@@ -72,3 +72,40 @@ test('DurableToolApprovalLedger survives close/reopen hibernation and expires ov
   await backend2.close();
   sql.close();
 });
+
+test('DurableToolApprovalLedger skips corrupt persisted rows on open() and wait() settles cleanly on decide()', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const unit = await backend.kv.open({
+    name: 'dsh_durable_tool_approvals',
+    version: 1,
+    tables: ['approvals'],
+    hasGlobal: false,
+  });
+  await unit.putRecord('approvals', 'corrupt-row-1', {
+    id: 'corrupt-row-1',
+    token: 'tok-corrupt',
+    status: 'pending',
+    createdAt: 1000,
+    expiresAt: null,
+    request: { v: 999, tool: '' },
+  });
+  await unit.close();
+
+  const ledger = createDurableToolApprovalLedger(backend);
+  await ledger.open();
+  assert.equal(ledger.get('corrupt-row-1'), undefined);
+  assert.equal(ledger.listPending().length, 0);
+
+  const grant = await ledger.issue({ v: 1, tool: 'write_file' });
+  const waiting = ledger.wait(grant.id, grant.token);
+  const [, outcome] = await Promise.all([
+    ledger.decide(grant.id, grant.token, 'approve'),
+    waiting,
+  ]);
+  assert.deepEqual(outcome, { status: 'approved' });
+
+  await ledger.close();
+  await backend.close();
+  sql.close();
+});

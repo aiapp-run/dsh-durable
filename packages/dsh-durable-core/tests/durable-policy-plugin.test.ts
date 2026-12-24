@@ -226,3 +226,28 @@ test('ToolReplayPolicyRegistry blocks failed and throwing billing calls until re
   await backend.close();
   sql.close();
 });
+
+test('RequestIdempotencyStore evicts completed entries before active in-flight ones, and ToolReplayPolicyRegistry rejects empty callId', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const runtime = await openDurablePolicyRuntime(backend, { maxRequestIds: 2 });
+
+  assert.deepEqual(await runtime.requests.begin('inflight-1', 'fp-1'), { kind: 'admitted' });
+  assert.deepEqual(await runtime.requests.begin('done-2', 'fp-2'), { kind: 'admitted' });
+  await runtime.requests.complete('done-2', { ok: true });
+  assert.deepEqual(await runtime.requests.begin('req-3', 'fp-3'), { kind: 'admitted' });
+
+  assert.deepEqual(await runtime.requests.begin('inflight-1', 'fp-1'), {
+    kind: 'duplicate',
+    status: 'in-flight',
+  });
+
+  await assert.rejects(
+    () => runtime.toolReplay.prepareExecution('', 'charge_credits'),
+    TypeError,
+  );
+
+  await runtime.close();
+  await backend.close();
+  sql.close();
+});

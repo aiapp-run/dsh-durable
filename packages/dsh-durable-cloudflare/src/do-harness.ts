@@ -87,9 +87,13 @@ export async function createDshDurableObjectRuntime(
 ): Promise<DshDurableObjectRuntime> {
   const backendName = options.backendName ?? 'durable';
   const adapted = adaptCloudflareDurableStorage(options.storage, work => options.state.waitUntil(work));
+  let sessionPersistenceRef: DurableSessionPersistence | undefined;
   const harness = new DshDurableObjectHarness({
     state: options.state,
     clock: adapted.clock,
+    onFlush: async () => {
+      await sessionPersistenceRef?.flush();
+    },
   });
 
   return harness.blockConcurrencyWhile(async () => {
@@ -100,6 +104,7 @@ export async function createDshDurableObjectRuntime(
     const unregisterBackend = ctx.storage.backend.register(backendName, backend);
 
     const sessionPersistence = adapted.createSessionPersistence(ctx);
+    sessionPersistenceRef = sessionPersistence;
     const credentials = adapted.createCredentials(ctx);
     await ctx.plugin(DurablePolicyService, {
       backendName,
@@ -118,15 +123,23 @@ export async function createDshDurableObjectRuntime(
     const hibernate = async (hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> => {
       if (hibernated) return;
       hibernated = true;
-      await sessionPersistence.flush();
+      let firstError: unknown;
+      const step = async (fn: () => Promise<void> | void): Promise<void> => {
+        try {
+          await fn();
+        } catch (error) {
+          if (firstError === undefined) firstError = error;
+        }
+      };
       if (hibernateOptions?.keepWakeup === true) {
-        await harness.confirmWakeup();
+        await step(() => harness.confirmWakeup());
       }
-      await harness.flush();
-      await approvals.close();
-      await ctx.fiber.dispose();
-      unregisterBackend();
-      await backend.close();
+      await step(() => harness.flush());
+      await step(() => approvals.close());
+      await step(() => ctx.fiber.dispose());
+      await step(() => unregisterBackend());
+      await step(() => backend.close());
+      if (firstError !== undefined) throw firstError;
     };
 
     const durableHarness = createDurableHarness({

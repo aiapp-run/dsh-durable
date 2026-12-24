@@ -116,6 +116,8 @@ test('Node runtime shutdown cancels pending timers cleanly without firing after 
     fired += 1;
   }, 20);
   await rt.shutdown();
+  await rt.shutdown();
   await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(fired, 0);
+  await assert.rejects(() => rt.approvals.issue({ v: 1, tool: 'noop' }), /not open/);
 });

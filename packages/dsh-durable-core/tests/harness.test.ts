@@ -159,6 +159,29 @@ test('DurableHarness forkSession closes open turns cleanly and recoverSession re
   assert.deepEqual(secondRecover.repairClosers, []);
   await secondRecover.handle.close();
 
+  // Re-open open turn to test idempotent concurrent applyRepair() and out-of-range fork atSeq.
+  const writeParent = await sessionPersistence.open(parentId, 'write');
+  await writeParent.append([
+    { type: 'turn/start', seq: SessionSeq(7), time: 2000, data: { turn: 2 } },
+  ]);
+  await writeParent.close();
+
+  await assert.rejects(
+    () => harness.forkSession({ sourceSessionId: parentId, newSessionId: SessionId('bad-fork'), atSeq: 999 }),
+    RangeError,
+  );
+
+  let recoverEvents = 0;
+  const unsub = harness.subscribeSession(parentId, ev => {
+    if (ev.kind === 'session_recovered') recoverEvents += 1;
+  });
+  const recConcurrent = await harness.recoverSession(parentId);
+  await Promise.all([recConcurrent.applyRepair(), recConcurrent.applyRepair()]);
+  await recConcurrent.applyRepair();
+  assert.equal(recoverEvents, 1);
+  unsub();
+  await recConcurrent.handle.close();
+
   await approvals.close();
   await policy.close();
   await backend.close();

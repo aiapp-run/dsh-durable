@@ -343,8 +343,12 @@ function parseStoredGrant(raw: unknown): DurableToolApprovalGrant | undefined {
   ) {
     return undefined;
   }
-  const request = parseToolApprovalRequest(Reflect.get(raw, 'request'));
-  return { id, token, request, status, createdAt, expiresAt };
+  try {
+    const request = parseToolApprovalRequest(Reflect.get(raw, 'request'));
+    return { id, token, request, status, createdAt, expiresAt };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -531,17 +535,21 @@ export function createDurableToolApprovalLedger(
       return pending;
     },
 
-    async wait(id: string, token: string) {
-      if (closed) return { status: 'cancelled' };
-      const { entry } = await entryFor(id, token);
-      if (entry.status !== 'pending') {
-        return WAIT_OUTCOMES[entry.status];
-      }
-      return new Promise<ToolApprovalOutcome>(resolve => {
-        const list = waiters.get(id) ?? [];
-        list.push(resolve);
-        waiters.set(id, list);
-      });
+    wait(id: string, token: string) {
+      let waitPromise: Promise<ToolApprovalOutcome> | undefined;
+      return exclusive(async () => {
+        if (closed) return { status: 'cancelled' as const };
+        const { entry } = await entryFor(id, token);
+        if (entry.status !== 'pending') {
+          return WAIT_OUTCOMES[entry.status];
+        }
+        waitPromise = new Promise<ToolApprovalOutcome>(resolve => {
+          const list = waiters.get(id) ?? [];
+          list.push(resolve);
+          waiters.set(id, list);
+        });
+        return undefined;
+      }).then(immediate => (immediate !== undefined ? immediate : waitPromise!));
     },
 
     close() {

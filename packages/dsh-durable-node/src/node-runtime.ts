@@ -108,14 +108,23 @@ export async function createNodeDurableRuntime(
   const shutdown = async (): Promise<void> => {
     if (shutDown) return;
     shutDown = true;
-    await alarm.deleteAlarm();
-    await sessionPersistence.flush();
-    await clock.flush();
-    await approvals.close();
-    await ctx.fiber.dispose();
-    unregisterBackend();
-    await backend.close();
-    sql.close();
+    let firstError: unknown;
+    const step = async (fn: () => Promise<void> | void): Promise<void> => {
+      try {
+        await fn();
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+      }
+    };
+    await step(() => alarm.deleteAlarm());
+    await step(() => sessionPersistence.flush());
+    await step(() => clock.flush());
+    await step(() => approvals.close());
+    await step(() => ctx.fiber.dispose());
+    await step(() => unregisterBackend());
+    await step(() => backend.close());
+    await step(() => sql.close());
+    if (firstError !== undefined) throw firstError;
   };
 
   const durableHarness = createDurableHarness({

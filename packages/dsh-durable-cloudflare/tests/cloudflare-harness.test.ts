@@ -189,3 +189,58 @@ test('Phase 3 E2E: createDshDurableObjectRuntime survives full hibernation and w
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DshDurableObjectHarness.flush() syncs sessionPersistence and hibernate() completes teardown on sync error', async () => {
+  const sqlite = createTestSqliteHandle(':memory:');
+  let syncCalls = 0;
+  let failSync = false;
+  const kvMap = new Map<string, unknown>();
+
+  const storage = {
+    sql: sqlite.sql,
+    transactionSync: sqlite.transactionSync,
+    sync: async () => {
+      syncCalls += 1;
+      if (failSync) {
+        throw new Error('simulated sync failure');
+      }
+      await sqlite.sync();
+    },
+    get: async (key: string) => kvMap.get(key),
+    put: async (key: string, value: unknown) => {
+      kvMap.set(key, value);
+    },
+    delete: async (key: string) => kvMap.delete(key),
+    list: async () => new Map<string, unknown>(),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  } as unknown as DurableObjectStorage;
+
+  const state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'> = {
+    blockConcurrencyWhile: fn => fn(),
+    waitUntil: () => {},
+  };
+
+  const rt = await createDshDurableObjectRuntime({ state, storage });
+  const handle = await rt.sessionPersistence.create({
+    version: 4,
+    id: 'do-flush-1' as never,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  const beforeFlush = syncCalls;
+  await rt.harness.flush();
+  assert.ok(syncCalls > beforeFlush, 'Expected harness.flush() to flush active session handles');
+
+  failSync = true;
+  await assert.rejects(
+    () => rt.hibernate(),
+    (err: unknown) =>
+      err instanceof AggregateError &&
+      err.errors.some(inner => inner instanceof Error && inner.message === 'simulated sync failure'),
+  );
+  // Approvals and backend should still have been closed despite sync failure.
+  await assert.rejects(() => rt.approvals.issue({ v: 1, tool: 'noop' }), /not open/);
+  await handle.close().catch(() => undefined);
+  sqlite.close();
+});
