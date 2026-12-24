@@ -15,6 +15,7 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 
 | Package | Purpose | Target Runtime |
 | --- | --- | --- |
+| [`@aiapp-dsh/dsh-durable`](./packages/dsh-durable) | Unified entrypoint package: root `.` / `./core` / `./harness` re-export runtime-agnostic core; `./cloudflare`, `./browser`, `./node` expose runtime adapters | Any JS/TS runtime |
 | [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin, reliability state machines | Any JS/TS runtime |
 | [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage` and `createDshDurableObjectRuntime` (SQLite + Alarm + Hibernation lifecycle) | Cloudflare Workers / Durable Objects |
 | [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks exclusive writer lock (`acquireBrowserStorageLock`) & IndexedDB KV (`createIndexedDbKvHandle`) | Browser / WebWorker |
@@ -23,10 +24,11 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 ## Quick Start
 
 ```ts
-import { createDshDurableObjectRuntime } from '@aiapp-dsh/dsh-durable-cloudflare'
+import { DurableSessionPersistence } from '@aiapp-dsh/dsh-durable'
+import { createDshDurableObjectRuntime } from '@aiapp-dsh/dsh-durable/cloudflare'
 
 const runtime = await createDshDurableObjectRuntime({ state, storage: state.storage })
-// runtime.sessionPersistence -> ctx.sessionPersistence
+// runtime.sessionPersistence instanceof DurableSessionPersistence
 // runtime.policy             -> ctx.durablePolicy (idempotency + toolReplay + reconcilers)
 // runtime.approvals          -> hibernation-safe tool approval ledger
 // runtime.durableHarness     -> submit(), subscribe(), forkSession(), recoverSession()

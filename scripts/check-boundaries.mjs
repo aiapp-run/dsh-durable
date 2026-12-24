@@ -24,6 +24,13 @@ const GENERAL_FORBIDDEN_PATTERNS = [
   { re: /\.(?:text|json)\s*\(\s*\)/, label: 'unbounded .text() / .json() (use bounded helper)', allowFile: 'payload-scan.ts' },
 ];
 
+const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts'];
+
+const UMBRELLA_FORBIDDEN_IMPORTS = [
+  { re: /['"]@aiapp-dsh\/dsh-durable-(?:cloudflare|browser|node)['"]/, label: 'runtime-specific @aiapp-dsh/dsh-durable-* import in core umbrella entrypoint' },
+  { re: /['"]\.\/(?:cloudflare|browser|node)(?:\.[jt]s)?['"]/, label: 'relative runtime-specific import in core umbrella entrypoint' },
+];
+
 function collectSourceFiles(dirAbs, out = []) {
   if (!existsSync(dirAbs)) return out;
   for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
@@ -59,7 +66,22 @@ export function scanBoundaries(repoRoot = DEFAULT_REPO_ROOT) {
     }
   }
 
-  const pkgDirs = ['dsh-durable-core', 'dsh-durable-cloudflare', 'dsh-durable-browser', 'dsh-durable-node'];
+  const umbrellaSrc = join(repoRoot, 'packages', 'dsh-durable', 'src');
+  for (const entryName of UMBRELLA_CORE_ENTRYPOINTS) {
+    const fileAbs = join(umbrellaSrc, entryName);
+    if (!existsSync(fileAbs)) continue;
+    const lines = readFileSync(fileAbs, 'utf8').split(/\r?\n/);
+    for (const rule of [...CORE_FORBIDDEN_PATTERNS, ...UMBRELLA_FORBIDDEN_IMPORTS]) {
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] ?? '';
+        if (rule.re.test(line)) {
+          violations.push(`${rule.label}: ${relative(repoRoot, fileAbs)}:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+  }
+
+  const pkgDirs = ['dsh-durable-core', 'dsh-durable-cloudflare', 'dsh-durable-browser', 'dsh-durable-node', 'dsh-durable'];
   let totalFiles = 0;
   for (const pkg of pkgDirs) {
     const srcDir = join(repoRoot, 'packages', pkg, 'src');

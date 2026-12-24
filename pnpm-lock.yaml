@@ -15,6 +15,46 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
+  packages/dsh-durable:
+    dependencies:
+      '@aiapp-dsh/dsh-durable-browser':
+        specifier: file:../dsh-durable-browser
+        version: link:../dsh-durable-browser
+      '@aiapp-dsh/dsh-durable-cloudflare':
+        specifier: file:../dsh-durable-cloudflare
+        version: link:../dsh-durable-cloudflare
+      '@aiapp-dsh/dsh-durable-core':
+        specifier: file:../dsh-durable-core
+        version: link:../dsh-durable-core
+      '@aiapp-dsh/dsh-durable-node':
+        specifier: file:../dsh-durable-node
+        version: link:../dsh-durable-node
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^4.20250414.0
+        version: 4.20260702.1
+      '@deepseek-ai/cordis':
+        specifier: ~4.2.0
+        version: 4.2.1
+      '@deepseek-ai/dsh-credentials':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-launch-environment@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-session':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)))
+      '@deepseek-ai/dsh-session-persistence':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.3.0-rc.2(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-storage':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-tools':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(81d95cfb264e4148dc98d692df6b5f52)
+      '@deepseek-ai/schemastery':
+        specifier: ~3.20.0
+        version: 3.20.1
+
   packages/dsh-durable-browser:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':

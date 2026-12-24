@@ -38,6 +38,11 @@ test('boundary scanner fails closed on host-leakage and unsafe-boundary fixtures
       join(root, 'packages/dsh-durable-cloudflare/src/bad-cf.ts'),
       'export const dec = new TextDecoder();\n',
     );
+    mkdirSync(join(root, 'packages/dsh-durable/src'), { recursive: true });
+    writeFileSync(
+      join(root, 'packages/dsh-durable/src/index.ts'),
+      "export * from '@aiapp-dsh/dsh-durable-node';\n",
+    );
 
     const result = scanBoundaries(root);
     assert.ok(result.violations.some((v) => v.includes('@cloudflare/*')));
@@ -48,6 +53,7 @@ test('boundary scanner fails closed on host-leakage and unsafe-boundary fixtures
     assert.ok(result.violations.some((v) => v.includes('as any')));
     assert.ok(result.violations.some((v) => v.includes('Number.isInteger(')));
     assert.ok(result.violations.some((v) => v.includes('new TextDecoder()')));
+    assert.ok(result.violations.some((v) => v.includes('core umbrella entrypoint')));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

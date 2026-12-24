@@ -1,6 +1,6 @@
 # Architecture
 
-`dsh-durable` separates **durable execution semantics** (`@aiapp-dsh/dsh-durable-core`) from **host runtime bindings** (`@aiapp-dsh/dsh-durable-cloudflare`, `@aiapp-dsh/dsh-durable-browser`).
+`dsh-durable` separates **durable execution semantics** (`@aiapp-dsh/dsh-durable-core`) from **host runtime bindings** (`@aiapp-dsh/dsh-durable-cloudflare`, `@aiapp-dsh/dsh-durable-browser`, `@aiapp-dsh/dsh-durable-node`), and exposes them through the unified barrel package `@aiapp-dsh/dsh-durable` (`.` / `./core` / `./harness` remain runtime-agnostic while `./cloudflare`, `./browser`, `./node` re-export each runtime adapter).
 
 ## 1. Host-Agnostic Core Contracts (`contracts.ts`)
 
