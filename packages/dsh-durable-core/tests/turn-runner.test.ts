@@ -802,3 +802,81 @@ test('DurableTurnRunner supports sleep and waitForEvent suspension across restar
 
   sql.close();
 });
+
+test('DurableTurnRunner cancelTurn closes dangling tool/call with synthetic tool/result before step/end and turn/end', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+
+  const sid = SessionId('cancel-approval-call');
+  await (await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false })).close();
+
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    requireApproval: call => ({ v: 1, tool: call.name }),
+    model: {
+      async generateStep({ turn }) {
+        if (turn === 1) {
+          return {
+            text: 'Requesting approval',
+            toolCalls: [{ callId: 'call-cancel-1', name: 'delete_prod', arguments: '{}' }],
+          };
+        }
+        return { text: 'Second turn succeeded.' };
+      },
+    },
+    tools: {
+      async execute() {
+        return { isError: false, value: { ok: true }, content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+  await runner.open();
+
+  const paused = await runner.submitTurn({ sessionId: sid, requestId: 'req-c1', prompt: 'Delete it' });
+  assert.equal(paused.status, 'awaiting_approval');
+
+  const cancelled = await runner.cancelTurn(sid, 'user_abort');
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.state?.status, 'cancelled');
+
+  const rh = await sp.open(sid, 'read');
+  const events = (await rh.read(0)).events;
+  await rh.close();
+
+  const toolCallIdx = events.findIndex(e => e.type === 'tool/call' && e.data.callId === 'call-cancel-1');
+  const toolResultIdx = events.findIndex(
+    e => e.type === 'tool/result' && e.data.message.toolCallId === 'call-cancel-1',
+  );
+  const stepEndIdx = events.findIndex(e => e.type === 'step/end');
+  const turnEndIdx = events.findIndex(e => e.type === 'turn/end');
+
+  assert.ok(toolCallIdx >= 0);
+  assert.ok(toolResultIdx > toolCallIdx);
+  assert.ok(stepEndIdx > toolResultIdx);
+  assert.ok(turnEndIdx > stepEndIdx);
+  const resultEv = events[toolResultIdx]!;
+  assert.equal(resultEv.type, 'tool/result');
+  if (resultEv.type === 'tool/result') {
+    assert.equal(resultEv.data.message.isError, true);
+  }
+
+  const nextTurn = await runner.submitTurn({ sessionId: sid, requestId: 'req-c2', prompt: 'Continue cleanly' });
+  assert.equal(nextTurn.status, 'completed');
+
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});

@@ -1588,6 +1588,17 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     const endTime = now();
     const closers: SessionEvent[] = [];
     if (analysis.openStep !== null) {
+      for (const call of analysis.unansweredCalls) {
+        const cancelledResult: ToolExecutionResult = {
+          isError: true,
+          content: [{ type: 'text', text: `Tool call ${call.name} cancelled by user before completion.` }],
+          error: {
+            message: `Tool call ${call.name} cancelled`,
+            info: { name: 'TurnCancelledError', code: 'TURN_CANCELLED' },
+          },
+        };
+        closers.push(buildToolResultEvent(seq++, endTime, record.turn, analysis.openStep, call.callId, cancelledResult));
+      }
       closers.push({
         type: 'step/end',
         seq: SessionSeq(seq++),
@@ -2256,8 +2267,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         await exclusiveQueue(async () => {
           const list = queuedBySession.get(sessionId);
           if (list !== undefined) {
-            for (const item of list) {
-              await kv.deleteRecord(QUEUE_TABLE, item.id);
+            if (list.length > 0) {
+              await kv.deleteRecords(QUEUE_TABLE, list.map(item => item.id));
             }
             queuedBySession.delete(sessionId);
           }
