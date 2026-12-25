@@ -14,10 +14,6 @@ import {
   type ControlPlaneDeps,
   type DurableEntityStore,
   type DurableObserver,
-  type DurablePolicyRuntime,
-  type DurableSubagentCoordinator,
-  type DurableToolApprovalLedger,
-  type DurableTurnRunner,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import type { NodeDurableRuntime } from './node-runtime.ts';
@@ -26,28 +22,13 @@ type SessionId = Parameters<SessionEventStream['publish']>[0];
 
 export interface NodeDurableHttpServerOptions {
   readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'> & {
-    readonly approvals?: {
-      get?: DurableToolApprovalLedger['get'];
-      listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
-      decide: DurableToolApprovalLedger['decide'];
-      cancel: DurableToolApprovalLedger['cancel'];
-      purgeSession?: DurableToolApprovalLedger['purgeSession'];
-    };
-    readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'> & {
-      readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'>;
-    };
+    readonly approvals?: ControlPlaneDeps['approvals'];
+    readonly policy?: ControlPlaneDeps['policy'];
     readonly scheduler?: ControlPlaneDeps['scheduler'];
-    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
-      purgeSession?: DurableSubagentCoordinator['purgeSession'];
-    };
+    readonly subagents?: ControlPlaneDeps['subagents'];
     readonly entityStore?: DurableEntityStore;
     readonly observer?: DurableObserver;
-    readonly turnRunner?: Pick<
-      DurableTurnRunner,
-      'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
-    > & {
-      purgeSession?: DurableTurnRunner['purgeSession'];
-    };
+    readonly turnRunner?: ControlPlaneDeps['turns'];
   };
   readonly maxBodyBytes?: number;
   readonly authorize?: (req: IncomingMessage, url: URL) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;

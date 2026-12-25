@@ -344,3 +344,44 @@ test('DurableTurnRunner cancelTurn clears pendingRetryTaskId and autoCompact tri
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('createDshLlmTurnAdapter preserves streamed tool-call arguments when block-end omits arguments', async () => {
+  const adapter = createDshLlmTurnAdapter({
+    provider: 'mock',
+    model: 'mock-1',
+    async *stream() {
+      yield {
+        type: 'tool-call-delta',
+        index: 0,
+        id: 'call-stream-1',
+        name: 'echo_msg',
+        argumentsDelta: '{"msg":',
+      };
+      yield {
+        type: 'tool-call-delta',
+        index: 0,
+        id: 'call-stream-1',
+        argumentsDelta: '"hello"}',
+      };
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'tool-call', id: 'call-stream-1', name: 'echo_msg' },
+      };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+    },
+  });
+
+  const step = await adapter.generateStep({
+    sessionId: SessionId('stream-args-sess'),
+    turn: 1,
+    step: 1,
+    events: [],
+  });
+  assert.equal(step.toolCalls?.length, 1);
+  assert.deepEqual(step.toolCalls?.[0], {
+    callId: 'call-stream-1',
+    name: 'echo_msg',
+    arguments: '{"msg":"hello"}',
+  });
+});

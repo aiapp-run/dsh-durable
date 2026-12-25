@@ -98,7 +98,9 @@ export interface ControlPlaneDeps {
     purgeSession?: DurableToolApprovalLedger['purgeSession'];
   };
   readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'> & {
-    readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'>;
+    readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'> & {
+      purgeSession?: DurablePolicyRuntime['toolReplay']['purgeSession'];
+    };
   };
   readonly turns?: Pick<
     DurableTurnRunner,
@@ -276,6 +278,7 @@ export async function dispatchControlPlaneRequest(
         await scheduler?.purgeSession?.(sessionId);
         await subagents?.purgeSession?.(sessionId);
         await approvals?.purgeSession?.(sessionId);
+        await policy?.toolReplay?.purgeSession?.(sessionId);
         await entities?.purgeSession(sessionId);
         return { status: 200, body: { deleted: true, sessionId } };
       }

@@ -563,10 +563,12 @@ export function createDurableToolApprovalLedger(
             toDelete.push(entry.id);
           }
         }
-        for (const id of toDelete) {
-          notifyWaiters(id, { status: 'cancelled' });
-          await kv.deleteRecord(APPROVALS_TABLE, id);
-          entries.delete(id);
+        if (toDelete.length > 0) {
+          await kv.deleteRecords(APPROVALS_TABLE, toDelete);
+          for (const id of toDelete) {
+            notifyWaiters(id, { status: 'cancelled' });
+            entries.delete(id);
+          }
         }
         return toDelete.length;
       });

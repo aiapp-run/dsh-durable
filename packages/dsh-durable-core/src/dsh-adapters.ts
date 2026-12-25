@@ -137,6 +137,9 @@ export function createDshLlmTurnAdapter(options: DshLlmTurnAdapterOptions): Dura
               name: chunk.name ?? '',
               arguments: '',
             };
+            if (chunk.id.length > 0) {
+              existing.id = chunk.id;
+            }
             if (chunk.name !== undefined && chunk.name.length > 0) {
               existing.name = chunk.name;
             }
@@ -150,10 +153,11 @@ export function createDshLlmTurnAdapter(options: DshLlmTurnAdapterOptions): Dura
               typeof chunk.block.id === 'string' &&
               typeof chunk.block.name === 'string'
             ) {
+              const prev = pendingCalls.get(chunk.index);
               pendingCalls.set(chunk.index, {
                 id: chunk.block.id,
                 name: chunk.block.name,
-                arguments: chunk.block.arguments ?? '',
+                arguments: chunk.block.arguments ?? prev?.arguments ?? '',
               });
             }
             break;

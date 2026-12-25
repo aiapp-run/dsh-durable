@@ -488,6 +488,21 @@ export class ToolReplayPolicyRegistry {
     await this.unit.putRecord(TOOL_CALLS_TABLE, callId, updated);
     this.calls.set(callId, updated);
   }
+
+  async purgeSession(sessionId: string): Promise<number> {
+    const toDelete: string[] = [];
+    for (const [callId, entry] of this.calls) {
+      if (entry.sessionId === sessionId) {
+        toDelete.push(callId);
+      }
+    }
+    if (toDelete.length === 0) return 0;
+    await this.unit.deleteRecords(TOOL_CALLS_TABLE, toDelete);
+    for (const callId of toDelete) {
+      this.calls.delete(callId);
+    }
+    return toDelete.length;
+  }
 }
 
 /** Registry for domain-provided external async operation reconcilers. */

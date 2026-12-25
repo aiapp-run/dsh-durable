@@ -188,3 +188,40 @@ test('DurableHarness forkSession closes open turns cleanly and recoverSession re
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('forkSession closes child write handle if entityStore.forkSessionEntities throws', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+
+  const harness = createDurableHarness({
+    sessionPersistence: sp,
+    policy,
+    approvals,
+    entityStore: {
+      async forkSessionEntities() {
+        throw new Error('simulated entity fork failure');
+      },
+    },
+  });
+
+  const srcId = SessionId('fork-err-src');
+  const dstId = SessionId('fork-err-dst');
+  await (await sp.create({ version: SESSION_FORMAT_VERSION, id: srcId, createdAt: 1000, isSeeded: false })).close();
+
+  await assert.rejects(
+    () => harness.forkSession({ sourceSessionId: srcId, newSessionId: dstId }),
+    /simulated entity fork failure/,
+  );
+  assert.equal(sp.isWriteOwned(dstId), false);
+
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});

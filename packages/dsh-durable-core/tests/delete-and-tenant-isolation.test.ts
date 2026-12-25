@@ -111,6 +111,17 @@ test('DELETE /sessions/:id cascades turns, queue, scheduler, subagents, approval
   assert.equal(subagents.listByParent(SessionId('tenant-a:s1')).length, 0);
   assert.equal(approvals.listPending('tenant-a:s1').length, 0);
 
+  // Also verify policy.toolReplay records are purged on DELETE /sessions/:id without touching other sessions.
+  await policy.toolReplay.prepareExecution('call-a-del', 'write_file', 'tenant-a:s1');
+  await policy.toolReplay.prepareExecution('call-b-keep', 'write_file', 'tenant-b:s1');
+  assert.equal(policy.toolReplay.hasCall('call-a-del'), true);
+  assert.equal(policy.toolReplay.hasCall('call-b-keep'), true);
+  assert.equal((await call('POST', '/sessions', { id: 'tenant-a:s1' }, authA)).status, 201);
+  const delAgain = await call('DELETE', '/sessions/tenant-a:s1', undefined, authA);
+  assert.equal(delAgain.status, 200);
+  assert.equal(policy.toolReplay.hasCall('call-a-del'), false);
+  assert.equal(policy.toolReplay.hasCall('call-b-keep'), true);
+
   await turns.close();
   await subagents.close();
   await scheduler.close();

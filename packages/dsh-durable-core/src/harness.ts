@@ -254,7 +254,12 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
           events: seedEvents,
         },
       });
-      await deps.entityStore?.forkSessionEntities(input.sourceSessionId, input.newSessionId);
+      try {
+        await deps.entityStore?.forkSessionEntities(input.sourceSessionId, input.newSessionId);
+      } catch (error) {
+        await handle.close().catch(() => undefined);
+        throw error;
+      }
 
       emit({
         kind: 'session_forked',
