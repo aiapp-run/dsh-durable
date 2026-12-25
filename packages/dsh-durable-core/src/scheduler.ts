@@ -29,6 +29,8 @@ export interface DurableTaskSchedulerOptions {
   readonly onTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
   readonly unitName?: string;
+  readonly retentionMs?: number;
+  readonly maxHistoryRecords?: number;
   readonly now?: () => number;
 }
 
@@ -44,6 +46,7 @@ export interface DurableTaskScheduler {
   signalEvent(sessionId: SessionId, eventKey: string, payload?: unknown): Promise<readonly DurableScheduledTask[]>;
   cancelTask(taskId: string): Promise<boolean>;
   processDueTasks(): Promise<readonly DurableScheduledTask[]>;
+  pruneHistory(): Promise<number>;
   getTask(taskId: string): DurableScheduledTask | undefined;
   listPending(sessionId?: SessionId): readonly DurableScheduledTask[];
   listTasks(sessionId?: SessionId): readonly DurableScheduledTask[];
@@ -118,6 +121,14 @@ function assertValidDelayMs(delayMs: number, label: string): number {
  */
 export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions): DurableTaskScheduler {
   const unitName = options.unitName ?? 'dsh_durable_scheduler';
+  const retentionMs = options.retentionMs;
+  const maxHistoryRecords = options.maxHistoryRecords;
+  if (retentionMs !== undefined && (!Number.isSafeInteger(retentionMs) || retentionMs < 1)) {
+    throw new RangeError(`retentionMs must be a positive safe integer, got ${String(retentionMs)}`);
+  }
+  if (maxHistoryRecords !== undefined && (!Number.isSafeInteger(maxHistoryRecords) || maxHistoryRecords < 0)) {
+    throw new RangeError(`maxHistoryRecords must be a non-negative safe integer, got ${String(maxHistoryRecords)}`);
+  }
   const now = options.now ?? (() => Date.now());
 
   let unit: KvUnit | undefined;
@@ -179,6 +190,38 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
     }
   };
 
+  const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
+    if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
+    const toDelete = new Set<string>();
+    const retainedTerminal: DurableScheduledTask[] = [];
+
+    for (const task of tasks.values()) {
+      if (task.status === 'pending') continue;
+      if (cutoff !== undefined && task.updatedAt <= cutoff) {
+        toDelete.add(task.id);
+      } else {
+        retainedTerminal.push(task);
+      }
+    }
+
+    if (maxHistoryRecords !== undefined && retainedTerminal.length > maxHistoryRecords) {
+      retainedTerminal.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
+      const excess = retainedTerminal.length - maxHistoryRecords;
+      for (let i = 0; i < excess; i += 1) {
+        toDelete.add(retainedTerminal[i]!.id);
+      }
+    }
+
+    if (toDelete.size === 0) return 0;
+    const ids = [...toDelete];
+    await kv.deleteRecords(TASKS_TABLE, ids);
+    for (const id of ids) {
+      tasks.delete(id);
+    }
+    return ids.length;
+  };
+
   return {
     open() {
       if (unit !== undefined) return Promise.resolve();
@@ -203,6 +246,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
             tasks.set(parsed.id, parsed);
           }
         }
+        await pruneHistoryLocked(openedUnit);
       })().finally(() => {
         opening = undefined;
       });
@@ -325,6 +369,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         }
         if (matches.length > 0) {
           await syncHostAlarm();
+          await pruneHistoryLocked(kv);
         }
         return matches;
       });
@@ -347,6 +392,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         await kv.putRecord(TASKS_TABLE, updated.id, updated);
         tasks.set(updated.id, updated);
         await syncHostAlarm();
+        await pruneHistoryLocked(kv);
         return true;
       });
     },
@@ -378,10 +424,20 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         if (fired.length > 0 || hasPendingAlarm) {
           await syncHostAlarm();
         }
+        if (fired.length > 0) {
+          await pruneHistoryLocked(kv);
+        }
         return fired;
       });
       await notifyDue(due);
       return due;
+    },
+
+    pruneHistory(): Promise<number> {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        return pruneHistoryLocked(kv);
+      });
     },
 
     getTask(taskId: string): DurableScheduledTask | undefined {

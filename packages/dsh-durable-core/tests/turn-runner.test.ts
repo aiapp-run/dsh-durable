@@ -13,6 +13,7 @@ import { createDurableToolApprovalLedger } from '../src/tool-approval.ts';
 import {
   NoResumableTurnError,
   TurnAlreadyActiveError,
+  TurnStepTimeoutError,
   createDurableTurnRunner,
 } from '../src/turn-runner.ts';
 import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence';
@@ -608,5 +609,196 @@ test('DurableTurnRunner scheduleResume cancellation cancels scheduler task and c
   await policy.close();
   await backend.close();
   await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner supports sleep and waitForEvent suspension across restart, plus hard stepTimeoutMs', async () => {
+  let fakeNow = 100_000;
+  const sql = createTestSqliteHandle();
+
+  // Phase 1: Turn triggers tool sleep -> suspends -> closes runtime (simulating DO cold eviction).
+  const sidSleep = SessionId('turn-sleep-1');
+  let toolExecCount = 0;
+  {
+    const ctx1 = new Context();
+    await ctx1.plugin(Storage);
+    const backend1 = new DurableStorageBackend(sql);
+    const sp1 = new DurableSessionPersistence(ctx1, sql);
+    const policy1 = await openDurablePolicyRuntime(backend1);
+    const approvals1 = createDurableToolApprovalLedger(backend1, { now: () => fakeNow });
+    await approvals1.open();
+    const harness1 = createDurableHarness({ sessionPersistence: sp1, policy: policy1, approvals: approvals1, now: () => fakeNow });
+    const scheduler1 = createDurableTaskScheduler({ backend: backend1, now: () => fakeNow });
+    await scheduler1.open();
+
+    const h = await sp1.create({ version: SESSION_FORMAT_VERSION, id: sidSleep, createdAt: fakeNow, isSeeded: false });
+    await h.close();
+
+    const runner1 = createDurableTurnRunner({
+      backend: backend1,
+      sessionPersistence: sp1,
+      durableHarness: harness1,
+      policy: policy1,
+      approvals: approvals1,
+      scheduler: scheduler1,
+      now: () => fakeNow,
+      model: {
+        async generateStep({ step }) {
+          if (step === 1) {
+            return {
+              text: 'Sleeping before checking',
+              toolCalls: [{ callId: 'call-sleep-1', name: 'wait_a_bit', arguments: '{}' }],
+            };
+          }
+          return { text: 'Woke up and finished.' };
+        },
+      },
+      tools: {
+        async execute() {
+          toolExecCount += 1;
+          return {
+            suspended: true,
+            suspension: { kind: 'sleep', delayMs: 500, payload: { reason: 'cooldown' } },
+          };
+        },
+      },
+    });
+    await runner1.open();
+
+    const paused = await runner1.submitTurn({ sessionId: sidSleep, requestId: 'req-sleep-1', prompt: 'Sleep and continue' });
+    assert.equal(paused.status, 'sleeping');
+    assert.equal(toolExecCount, 1);
+
+    await runner1.close();
+    await scheduler1.close();
+    await approvals1.close();
+    await policy1.close();
+    await backend1.close();
+    await ctx1.fiber.dispose();
+  }
+
+  // Phase 2: Reopen fresh runtime after time advances -> processDueTasks wakes and resumes turn without re-running tool!
+  {
+    fakeNow += 600;
+    const ctx2 = new Context();
+    await ctx2.plugin(Storage);
+    const backend2 = new DurableStorageBackend(sql);
+    const sp2 = new DurableSessionPersistence(ctx2, sql);
+    const policy2 = await openDurablePolicyRuntime(backend2);
+    const approvals2 = createDurableToolApprovalLedger(backend2, { now: () => fakeNow });
+    await approvals2.open();
+    const harness2 = createDurableHarness({ sessionPersistence: sp2, policy: policy2, approvals: approvals2, now: () => fakeNow });
+
+    let runner2Ref: ReturnType<typeof createDurableTurnRunner> | undefined;
+    const scheduler2 = createDurableTaskScheduler({
+      backend: backend2,
+      now: () => fakeNow,
+      onTaskDue: async task => {
+        if (task.kind === 'sleep' && runner2Ref !== undefined) {
+          await runner2Ref.resumeTurn(task.sessionId);
+        }
+      },
+    });
+    await scheduler2.open();
+
+    const runner2 = createDurableTurnRunner({
+      backend: backend2,
+      sessionPersistence: sp2,
+      durableHarness: harness2,
+      policy: policy2,
+      approvals: approvals2,
+      scheduler: scheduler2,
+      now: () => fakeNow,
+      model: {
+        async generateStep({ step, events }) {
+          if (step === 1) {
+            return { text: 'unexpected step 1' };
+          }
+          const toolRes = [...events].reverse().find(e => e.type === 'tool/result');
+          assert.ok(toolRes?.type === 'tool/result');
+          assert.ok(JSON.stringify(toolRes.data.message.content).includes('cooldown'));
+          return { text: 'Woke up and finished.' };
+        },
+      },
+      tools: {
+        async execute() {
+          toolExecCount += 1;
+          return { isError: false, value: {}, content: [{ type: 'text', text: '{}' }] };
+        },
+      },
+    });
+    runner2Ref = runner2;
+    await runner2.open();
+
+    // Before due task fires, resumeTurn keeps sleeping.
+    const due = await scheduler2.processDueTasks();
+    assert.equal(due.length, 1);
+    assert.equal(runner2.getTurnState(sidSleep)?.status, 'completed');
+    assert.equal(toolExecCount, 1);
+    await runner2.close();
+
+    // Also test waitForEvent + signalEvent and stepTimeoutMs hard timeout on an uncooperative model adapter.
+    const sidWait = SessionId('turn-wait-1');
+    const hw = await sp2.create({ version: SESSION_FORMAT_VERSION, id: sidWait, createdAt: fakeNow, isSeeded: false });
+    await hw.close();
+
+    const runnerWait = createDurableTurnRunner({
+      backend: backend2,
+      sessionPersistence: sp2,
+      durableHarness: harness2,
+      policy: policy2,
+      approvals: approvals2,
+      scheduler: scheduler2,
+      stepTimeoutMs: 25,
+      now: () => fakeNow,
+      model: {
+        async generateStep({ step, events }) {
+          if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('hang forever'))) {
+            return new Promise<never>(() => {});
+          }
+          if (step === 1) {
+            return {
+              text: 'Waiting for webhook',
+              toolCalls: [{ callId: 'call-wait-1', name: 'await_hook', arguments: '{}' }],
+            };
+          }
+          const toolRes = [...events].reverse().find(e => e.type === 'tool/result');
+          assert.ok(toolRes?.type === 'tool/result');
+          assert.ok(JSON.stringify(toolRes.data.message.content).includes('paid-42'));
+          return { text: 'Webhook received.' };
+        },
+      },
+      tools: {
+        async execute() {
+          return {
+            suspended: true,
+            suspension: { kind: 'wait_for_event', eventKey: 'webhook:paid', timeoutMs: 10_000 },
+          };
+        },
+      },
+    });
+    await runnerWait.open();
+
+    const waiting = await runnerWait.submitTurn({ sessionId: sidWait, requestId: 'req-wait-1', prompt: 'Wait hook' });
+    assert.equal(waiting.status, 'waiting_for_event');
+    await scheduler2.signalEvent(sidWait, 'webhook:paid', { orderId: 'paid-42' });
+    const resumed = await runnerWait.resumeTurn(sidWait);
+    assert.equal(resumed.status, 'completed');
+
+    // Hard stepTimeoutMs aborts hanging model adapter that ignores AbortSignal, marks failed, and frees session lock.
+    await assert.rejects(
+      () => runnerWait.submitTurn({ sessionId: sidWait, requestId: 'req-hang-1', prompt: 'hang forever' }),
+      TurnStepTimeoutError,
+    );
+    assert.equal(runnerWait.getTurnState(sidWait)?.status, 'failed');
+
+    await runnerWait.close();
+    await scheduler2.close();
+    await approvals2.close();
+    await policy2.close();
+    await backend2.close();
+    await ctx2.fiber.dispose();
+  }
+
   sql.close();
 });

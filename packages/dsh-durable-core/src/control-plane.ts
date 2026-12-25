@@ -36,7 +36,11 @@ export interface ControlPlaneJsonResponse {
 export interface ControlPlaneDeps {
   readonly sessionPersistence: SessionPersistence;
   readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
-  readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
+  readonly approvals?: {
+    listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
+    decide: DurableToolApprovalLedger['decide'];
+    cancel: DurableToolApprovalLedger['cancel'];
+  };
   readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
   readonly turns?: Pick<
     DurableTurnRunner,
@@ -438,7 +442,7 @@ export async function dispatchControlPlaneRequest(
         return { status: 404, body: { error: 'session_not_found' } };
       }
       const pendingApprovals =
-        approvals?.listPending().map(grant => ({
+        approvals?.listPending(sessionId).map(grant => ({
           id: grant.id,
           request: grant.request,
           status: grant.status,
@@ -533,6 +537,7 @@ export async function dispatchControlPlaneRequest(
         const atSeqRaw = Reflect.get(body.value, 'atSeq');
         const waitTimeoutMsRaw = Reflect.get(body.value, 'waitTimeoutMs');
         const registerWaitRaw = Reflect.get(body.value, 'registerWait');
+        const autoRunRaw = Reflect.get(body.value, 'autoRun');
         if (typeof subagentKeyRaw !== 'string' || subagentKeyRaw.length === 0) {
           return { status: 400, body: { error: 'invalid_subagent_key' } };
         }
@@ -554,6 +559,9 @@ export async function dispatchControlPlaneRequest(
         if (registerWaitRaw !== undefined && typeof registerWaitRaw !== 'boolean') {
           return { status: 400, body: { error: 'invalid_register_wait' } };
         }
+        if (autoRunRaw !== undefined && typeof autoRunRaw !== 'boolean') {
+          return { status: 400, body: { error: 'invalid_auto_run' } };
+        }
         try {
           const spawned = await subagents.spawn({
             parentSessionId: sessionId,
@@ -563,6 +571,7 @@ export async function dispatchControlPlaneRequest(
             ...(atSeqRaw !== undefined ? { atSeq: atSeqRaw } : {}),
             ...(waitTimeoutMsRaw !== undefined ? { waitTimeoutMs: waitTimeoutMsRaw } : {}),
             ...(registerWaitRaw !== undefined ? { registerWait: registerWaitRaw } : {}),
+            ...(autoRunRaw !== undefined ? { autoRun: autoRunRaw } : {}),
           });
           return {
             status: spawned.reused ? 200 : 201,
@@ -570,6 +579,7 @@ export async function dispatchControlPlaneRequest(
               subagent: spawned.record,
               reused: spawned.reused,
               ...(spawned.waitTaskId !== undefined ? { waitTaskId: spawned.waitTaskId } : {}),
+              ...(spawned.autoStarted !== undefined ? { autoStarted: spawned.autoStarted } : {}),
             },
           };
         } catch (error) {

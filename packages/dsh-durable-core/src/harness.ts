@@ -226,13 +226,20 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
       const seedEvents: SessionEvent[] = [...baseEvents, ...closers];
       const inheritedEventCount = baseEvents.length;
 
+      const origin = input.origin ?? 'side';
+      const delegationDepth =
+        origin === 'subagent'
+          ? (sourceHeader.delegationDepth ?? 0) + 1
+          : sourceHeader.delegationDepth;
+
       const childHeader: SessionHeader = {
         version: SESSION_FORMAT_VERSION,
         id: input.newSessionId,
         createdAt: input.createdAt ?? now(),
         isSeeded: true,
         parentSession: input.sourceSessionId,
-        origin: input.origin ?? 'side',
+        origin,
+        ...(delegationDepth !== undefined ? { delegationDepth } : {}),
         ...(sourceHeader.cwd !== undefined ? { cwd: sourceHeader.cwd } : {}),
         ...(sourceHeader.agentPreset !== undefined ? { agentPreset: sourceHeader.agentPreset } : {}),
       };

@@ -99,3 +99,42 @@ test('DurableTaskScheduler persists sleep, resume_turn, and waitForEvent across 
   await backend2.close();
   sql.close();
 });
+
+test('DurableTaskScheduler GC prunes terminal tasks by retentionMs and maxHistoryRecords without touching pending tasks', async () => {
+  let fakeNow = 50_000;
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const scheduler = createDurableTaskScheduler({
+    backend,
+    retentionMs: 1_000,
+    maxHistoryRecords: 1,
+    now: () => fakeNow,
+  });
+  await scheduler.open();
+
+  const sid = SessionId('sched-gc-1');
+  const t1 = await scheduler.scheduleSleep(sid, 10);
+  const t2 = await scheduler.scheduleSleep(sid, 20);
+  const t3 = await scheduler.scheduleSleep(sid, 30);
+  const pendingKeep = await scheduler.scheduleSleep(sid, 5_000);
+
+  fakeNow += 50;
+  await scheduler.processDueTasks();
+  // maxHistoryRecords=1 retains only the newest terminal task alongside the pending task.
+  assert.equal(scheduler.listTasks(sid).length, 2);
+  assert.equal(scheduler.getTask(pendingKeep.id)?.status, 'pending');
+  const remainingTerminal = scheduler.listTasks(sid).filter(t => t.status !== 'pending');
+  assert.equal(remainingTerminal.length, 1);
+  assert.ok([t1.id, t2.id, t3.id].includes(remainingTerminal[0]!.id));
+
+  // Advance past retentionMs -> remaining terminal task is pruned, pending task stays!
+  fakeNow += 2_000;
+  const pruned = await scheduler.pruneHistory();
+  assert.equal(pruned, 1);
+  assert.equal(scheduler.listTasks(sid).length, 1);
+  assert.equal(scheduler.getTask(pendingKeep.id)?.status, 'pending');
+
+  await scheduler.close();
+  await backend.close();
+  sql.close();
+});

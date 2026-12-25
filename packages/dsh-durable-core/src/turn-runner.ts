@@ -11,6 +11,8 @@ import {
 } from '@deepseek-ai/dsh-session-persistence';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+
+type JsonValue = Exclude<ToolExecutionResult['value'], undefined>;
 import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
@@ -52,6 +54,16 @@ export class NoResumableTurnError extends Error {
   }
 }
 
+export class TurnStepTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`Turn step timed out after ${timeoutMs}ms`);
+    this.name = 'TurnStepTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface DurableTurnModelToolCall {
   readonly callId: string;
   readonly name: string;
@@ -77,6 +89,14 @@ export interface DurableTurnModelAdapter {
   }): Promise<DurableTurnModelStepResult>;
 }
 
+export type DurableTurnToolSuspension =
+  | { readonly kind: 'sleep'; readonly delayMs: number; readonly payload?: unknown }
+  | { readonly kind: 'wait_for_event'; readonly eventKey: string; readonly timeoutMs?: number };
+
+export type DurableTurnToolExecuteOutcome =
+  | ToolExecutionResult
+  | { readonly suspended: true; readonly suspension: DurableTurnToolSuspension };
+
 export interface DurableTurnToolExecutor {
   execute(input: {
     readonly sessionId: SessionId;
@@ -86,7 +106,13 @@ export interface DurableTurnToolExecutor {
     readonly name: string;
     readonly arguments: string;
     readonly signal?: AbortSignal;
-  }): Promise<ToolExecutionResult>;
+  }): Promise<DurableTurnToolExecuteOutcome>;
+}
+
+export function isSuspendedToolOutcome(
+  outcome: DurableTurnToolExecuteOutcome,
+): outcome is { readonly suspended: true; readonly suspension: DurableTurnToolSuspension } {
+  return typeof outcome === 'object' && outcome !== null && Reflect.get(outcome, 'suspended') === true;
 }
 
 export type DurableTurnApprovalDecider = (
@@ -98,6 +124,8 @@ export type DurableTurnStatus =
   | 'running'
   | 'awaiting_approval'
   | 'blocked_reconciliation'
+  | 'sleeping'
+  | 'waiting_for_event'
   | 'completed'
   | 'cancelled'
   | 'failed';
@@ -119,6 +147,15 @@ export interface DurableTurnPendingApproval {
   readonly toolName: string;
 }
 
+export interface DurableTurnPendingSuspension {
+  readonly taskId: string;
+  readonly kind: 'sleep' | 'wait_for_event';
+  readonly callId: string;
+  readonly toolName: string;
+  readonly wakeAt: number | null;
+  readonly eventKey?: string;
+}
+
 export interface DurableTurnState {
   readonly turnId: string;
   readonly requestId: string;
@@ -128,6 +165,7 @@ export interface DurableTurnState {
   readonly status: DurableTurnStatus;
   readonly prompt: string;
   readonly pendingApproval?: DurableTurnPendingApproval;
+  readonly pendingSuspension?: DurableTurnPendingSuspension;
   readonly blockedCallId?: string;
   readonly errorCode?: string;
   readonly createdAt: number;
@@ -152,6 +190,8 @@ export type DurableTurnRunOutcome =
   | { readonly status: 'cancelled'; readonly state: DurableTurnState }
   | { readonly status: 'awaiting_approval'; readonly state: DurableTurnState; readonly approvalId: string }
   | { readonly status: 'blocked_reconciliation'; readonly state: DurableTurnState; readonly callId: string }
+  | { readonly status: 'sleeping'; readonly state: DurableTurnState; readonly taskId: string }
+  | { readonly status: 'waiting_for_event'; readonly state: DurableTurnState; readonly taskId: string; readonly eventKey: string }
   | { readonly status: 'duplicate'; readonly duplicate: Exclude<RequestBeginResult, { kind: 'admitted' }> };
 
 export interface DurableTurnRunnerOptions {
@@ -164,9 +204,15 @@ export interface DurableTurnRunnerOptions {
   readonly tools: DurableTurnToolExecutor;
   readonly requireApproval?: DurableTurnApprovalDecider;
   readonly clock?: DurableScheduleClock;
-  readonly scheduler?: Pick<DurableTaskScheduler, 'scheduleResumeTurn' | 'cancelTask'>;
+  readonly scheduler?: Pick<
+    DurableTaskScheduler,
+    'scheduleResumeTurn' | 'scheduleSleep' | 'waitForEvent' | 'getTask' | 'cancelTask'
+  >;
   readonly observer?: DurableObserver;
   readonly maxSteps?: number;
+  readonly stepTimeoutMs?: number;
+  readonly retentionMs?: number;
+  readonly maxHistoryRecords?: number;
   readonly unitName?: string;
   readonly now?: () => number;
 }
@@ -184,6 +230,7 @@ export interface DurableTurnRunner {
   }): Promise<DurableQueuedInput>;
   listQueue(sessionId: SessionId): readonly DurableQueuedInput[];
   scheduleResume(sessionId: SessionId, delayMs?: number): () => void;
+  pruneHistory(): Promise<number>;
   getTurnState(sessionId: SessionId): DurableTurnState | undefined;
   close(): Promise<void>;
 }
@@ -201,6 +248,8 @@ function isTurnStatus(value: unknown): value is DurableTurnStatus {
     value === 'running' ||
     value === 'awaiting_approval' ||
     value === 'blocked_reconciliation' ||
+    value === 'sleeping' ||
+    value === 'waiting_for_event' ||
     value === 'completed' ||
     value === 'cancelled' ||
     value === 'failed'
@@ -279,6 +328,44 @@ function createChainedAbortController(parentSignal?: AbortSignal): AbortControll
   };
 }
 
+function tryUnrefTimer(timer: unknown): void {
+  if (typeof timer === 'object' && timer !== null) {
+    const unref: unknown = Reflect.get(timer, 'unref');
+    if (typeof unref === 'function') {
+      Reflect.apply(unref, timer, []);
+    }
+  }
+}
+
+async function runWithStepTimeout<T>(
+  timeoutMs: number | undefined,
+  parentSignal: AbortSignal | undefined,
+  fn: (stepSignal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  if (timeoutMs === undefined) {
+    return fn(parentSignal);
+  }
+  const handle = createChainedAbortController(parentSignal);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const timeoutErr = new TurnStepTimeoutError(timeoutMs);
+      handle.abort(timeoutErr);
+      reject(timeoutErr);
+    }, timeoutMs);
+    tryUnrefTimer(timer);
+  });
+  try {
+    return await Promise.race([fn(handle.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    handle.dispose();
+  }
+}
+
 function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
   if (!isPlainRecord(raw)) return undefined;
   const turnId = Reflect.get(raw, 'turnId');
@@ -331,6 +418,37 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
     }
     pendingApproval = { approvalId, callId, toolName };
   }
+  const pendingSuspensionRaw = Reflect.get(raw, 'pendingSuspension');
+  let pendingSuspension: DurableTurnPendingSuspension | undefined;
+  if (pendingSuspensionRaw !== undefined) {
+    if (!isPlainRecord(pendingSuspensionRaw)) return undefined;
+    const taskId = Reflect.get(pendingSuspensionRaw, 'taskId');
+    const kind = Reflect.get(pendingSuspensionRaw, 'kind');
+    const callId = Reflect.get(pendingSuspensionRaw, 'callId');
+    const toolName = Reflect.get(pendingSuspensionRaw, 'toolName');
+    const wakeAt = Reflect.get(pendingSuspensionRaw, 'wakeAt');
+    const eventKey = Reflect.get(pendingSuspensionRaw, 'eventKey');
+    if (
+      typeof taskId !== 'string' ||
+      taskId.length === 0 ||
+      (kind !== 'sleep' && kind !== 'wait_for_event') ||
+      typeof callId !== 'string' ||
+      callId.length === 0 ||
+      typeof toolName !== 'string' ||
+      toolName.length === 0 ||
+      (wakeAt !== null && (typeof wakeAt !== 'number' || !Number.isSafeInteger(wakeAt) || wakeAt < 0))
+    ) {
+      return undefined;
+    }
+    pendingSuspension = {
+      taskId,
+      kind,
+      callId,
+      toolName,
+      wakeAt,
+      ...(typeof eventKey === 'string' && eventKey.length > 0 ? { eventKey } : {}),
+    };
+  }
   const pendingApprovalToken = Reflect.get(raw, 'pendingApprovalToken');
   const pendingArguments = Reflect.get(raw, 'pendingArguments');
   const blockedCallId = Reflect.get(raw, 'blockedCallId');
@@ -346,6 +464,7 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
     createdAt,
     updatedAt,
     ...(pendingApproval !== undefined ? { pendingApproval } : {}),
+    ...(pendingSuspension !== undefined ? { pendingSuspension } : {}),
     ...(typeof pendingApprovalToken === 'string' ? { pendingApprovalToken } : {}),
     ...(typeof pendingArguments === 'string' ? { pendingArguments } : {}),
     ...(typeof blockedCallId === 'string' ? { blockedCallId } : {}),
@@ -363,11 +482,37 @@ function redactTurnState(record: StoredTurnRecord): DurableTurnState {
     status: record.status,
     prompt: record.prompt,
     ...(record.pendingApproval !== undefined ? { pendingApproval: record.pendingApproval } : {}),
+    ...(record.pendingSuspension !== undefined ? { pendingSuspension: record.pendingSuspension } : {}),
     ...(record.blockedCallId !== undefined ? { blockedCallId: record.blockedCallId } : {}),
     ...(record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
+}
+
+function toJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => toJsonValue(item));
+  }
+  if (typeof value === 'object') {
+    const out: { [key: string]: JsonValue } = {};
+    for (const key of Object.keys(value)) {
+      if (!FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+        const prop = Reflect.get(value, key);
+        if (prop !== undefined && typeof prop !== 'function' && typeof prop !== 'symbol') {
+          out[key] = toJsonValue(prop);
+        }
+      }
+    }
+    return out;
+  }
+  return null;
 }
 
 function makeMessageId(): MessageIdType {
@@ -496,6 +641,18 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   if (!Number.isSafeInteger(maxSteps) || maxSteps < 1) {
     throw new RangeError(`maxSteps must be a positive safe integer, got ${String(maxSteps)}`);
   }
+  const stepTimeoutMs = options.stepTimeoutMs;
+  if (stepTimeoutMs !== undefined && (!Number.isSafeInteger(stepTimeoutMs) || stepTimeoutMs < 1)) {
+    throw new RangeError(`stepTimeoutMs must be a positive safe integer, got ${String(stepTimeoutMs)}`);
+  }
+  const retentionMs = options.retentionMs;
+  const maxHistoryRecords = options.maxHistoryRecords;
+  if (retentionMs !== undefined && (!Number.isSafeInteger(retentionMs) || retentionMs < 1)) {
+    throw new RangeError(`retentionMs must be a positive safe integer, got ${String(retentionMs)}`);
+  }
+  if (maxHistoryRecords !== undefined && (!Number.isSafeInteger(maxHistoryRecords) || maxHistoryRecords < 0)) {
+    throw new RangeError(`maxHistoryRecords must be a non-negative safe integer, got ${String(maxHistoryRecords)}`);
+  }
   const unitName = options.unitName ?? 'dsh_durable_turns';
   const now = options.now ?? (() => Date.now());
 
@@ -575,6 +732,40 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     return record;
   };
 
+  const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
+    if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
+    const toDelete = new Set<SessionId>();
+    const retainedTerminal: StoredTurnRecord[] = [];
+
+    for (const record of records.values()) {
+      if (record.status !== 'completed' && record.status !== 'cancelled' && record.status !== 'failed') continue;
+      if (activeSessions.has(record.sessionId)) continue;
+      if ((queuedBySession.get(record.sessionId)?.length ?? 0) > 0) continue;
+      if (cutoff !== undefined && record.updatedAt <= cutoff) {
+        toDelete.add(record.sessionId);
+      } else {
+        retainedTerminal.push(record);
+      }
+    }
+
+    if (maxHistoryRecords !== undefined && retainedTerminal.length > maxHistoryRecords) {
+      retainedTerminal.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
+      const excess = retainedTerminal.length - maxHistoryRecords;
+      for (let i = 0; i < excess; i += 1) {
+        toDelete.add(retainedTerminal[i]!.sessionId);
+      }
+    }
+
+    if (toDelete.size === 0) return 0;
+    const ids = [...toDelete];
+    await kv.deleteRecords(TURNS_TABLE, ids);
+    for (const id of ids) {
+      records.delete(id);
+    }
+    return ids.length;
+  };
+
   const appendAndFlush = async (handle: SessionHandle, batch: readonly SessionEvent[]): Promise<void> => {
     if (batch.length === 0) return;
     await options.durableHarness.events.appendAndPublish(handle, batch);
@@ -599,7 +790,10 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       if (!approvedCallIds?.has(call.callId) && !options.policy.toolReplay.hasCall(call.callId) && options.requireApproval !== undefined) {
         const approvalReq = options.requireApproval(call, options.policy.toolReplay.getToolPolicy(call.name));
         if (approvalReq !== undefined) {
-          const grant = await options.approvals.issue(approvalReq);
+          const grant = await options.approvals.issue({
+            ...approvalReq,
+            sessionId: approvalReq.sessionId ?? sessionId,
+          });
           current = await saveRecord({
             ...current,
             status: 'awaiting_approval',
@@ -723,15 +917,75 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
 
       const toolStart = now();
-      const execResult = await options.tools.execute({
-        sessionId,
-        turn: current.turn,
-        step: current.step,
-        callId: call.callId,
-        name: call.name,
-        arguments: call.arguments,
-        ...(signal !== undefined ? { signal } : {}),
-      });
+      const execOutcome = await runWithStepTimeout(stepTimeoutMs, signal, stepSignal =>
+        options.tools.execute({
+          sessionId,
+          turn: current.turn,
+          step: current.step,
+          callId: call.callId,
+          name: call.name,
+          arguments: call.arguments,
+          ...(stepSignal !== undefined ? { signal: stepSignal } : {}),
+        }),
+      );
+      if (isSuspendedToolOutcome(execOutcome)) {
+        if (options.scheduler === undefined) {
+          throw new Error('Tool suspension requires DurableTurnRunnerOptions.scheduler');
+        }
+        const susp = execOutcome.suspension;
+        const task =
+          susp.kind === 'sleep'
+            ? await options.scheduler.scheduleSleep(sessionId, susp.delayMs, susp.payload)
+            : await options.scheduler.waitForEvent(
+                sessionId,
+                susp.eventKey,
+                susp.timeoutMs !== undefined ? { timeoutMs: susp.timeoutMs } : undefined,
+              );
+        const suspendedAt = now();
+        const nextStatus: DurableTurnStatus = susp.kind === 'sleep' ? 'sleeping' : 'waiting_for_event';
+        current = await saveRecord({
+          ...current,
+          status: nextStatus,
+          pendingApproval: undefined,
+          pendingApprovalToken: undefined,
+          pendingArguments: undefined,
+          blockedCallId: undefined,
+          pendingSuspension: {
+            taskId: task.id,
+            kind: susp.kind,
+            callId: call.callId,
+            toolName: call.name,
+            wakeAt: task.wakeAt,
+            ...(task.eventKey !== undefined ? { eventKey: task.eventKey } : {}),
+          },
+          updatedAt: suspendedAt,
+        });
+        emitDurableTrace(options.observer, {
+          kind: 'turn_end',
+          sessionId,
+          turnId: current.turnId,
+          turn: current.turn,
+          status: nextStatus,
+          durationMs: Math.max(0, suspendedAt - current.createdAt),
+          time: suspendedAt,
+        });
+        if (susp.kind === 'sleep') {
+          return {
+            kind: 'paused',
+            outcome: { status: 'sleeping', state: redactTurnState(current), taskId: task.id },
+          };
+        }
+        return {
+          kind: 'paused',
+          outcome: {
+            status: 'waiting_for_event',
+            state: redactTurnState(current),
+            taskId: task.id,
+            eventKey: susp.eventKey,
+          },
+        };
+      }
+      const execResult = execOutcome;
       const toolEnd = now();
       await options.policy.toolReplay.recordResult(call.callId, execResult);
       const ev = buildToolResultEvent(seqRef.value++, toolEnd, current.turn, current.step, call.callId, execResult);
@@ -807,22 +1061,24 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
       const history = (await handle.read(0)).events;
       const modelStart = now();
-      const modelResult = await options.model.generateStep({
-        sessionId,
-        turn: current.turn,
-        step,
-        events: history,
-        ...(signal !== undefined ? { signal } : {}),
-        onDelta(delta) {
-          options.durableHarness.events.publishDelta({
-            sessionId,
-            turn: current.turn,
-            step,
-            channel: delta.channel,
-            delta: delta.delta,
-          });
-        },
-      });
+      const modelResult = await runWithStepTimeout(stepTimeoutMs, signal, stepSignal =>
+        options.model.generateStep({
+          sessionId,
+          turn: current.turn,
+          step,
+          events: history,
+          ...(stepSignal !== undefined ? { signal: stepSignal } : {}),
+          onDelta(delta) {
+            options.durableHarness.events.publishDelta({
+              sessionId,
+              turn: current.turn,
+              step,
+              channel: delta.channel,
+              delta: delta.delta,
+            });
+          },
+        }),
+      );
       const modelEnd = now();
       signal?.throwIfAborted();
 
@@ -999,6 +1255,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       pendingApproval: undefined,
       pendingApprovalToken: undefined,
       pendingArguments: undefined,
+      pendingSuspension: undefined,
       blockedCallId: undefined,
       updatedAt: endTime,
     });
@@ -1258,6 +1515,52 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           }
         }
 
+        if (
+          (stored.status === 'sleeping' || stored.status === 'waiting_for_event') &&
+          stored.pendingSuspension !== undefined
+        ) {
+          const susp = stored.pendingSuspension;
+          const task = options.scheduler?.getTask(susp.taskId);
+          if (task === undefined || task.status === 'pending') {
+            if (stored.status === 'sleeping') {
+              return { status: 'sleeping', state: redactTurnState(stored), taskId: susp.taskId };
+            }
+            return {
+              status: 'waiting_for_event',
+              state: redactTurnState(stored),
+              taskId: susp.taskId,
+              eventKey: susp.eventKey ?? '',
+            };
+          }
+          if (task.status === 'cancelled') {
+            const cancelled = await abortOpenTurn(handle, stored);
+            return { status: 'cancelled', state: redactTurnState(cancelled) };
+          }
+          const wakePayload: { [key: string]: JsonValue } = {
+            kind: task.kind,
+            status: task.status,
+            timedOut: task.status === 'timed_out',
+            ...(task.eventKey !== undefined ? { eventKey: task.eventKey } : {}),
+            ...(task.payload !== undefined ? { payload: toJsonValue(task.payload) } : {}),
+          };
+          const wakeResult: ToolExecutionResult = {
+            isError: false,
+            value: wakePayload,
+            content: [{ type: 'text', text: JSON.stringify(wakePayload) }],
+          };
+          await options.policy.toolReplay.recordResult(susp.callId, wakeResult).catch(() => undefined);
+          await appendAndFlush(handle, [
+            buildToolResultEvent(seqRef.value++, now(), stored.turn, currentStep, susp.callId, wakeResult),
+          ]);
+          remainingCalls = remainingCalls.filter(call => call.callId !== susp.callId);
+          currentRecord = await saveRecord({
+            ...stored,
+            status: 'running',
+            pendingSuspension: undefined,
+            updatedAt: now(),
+          });
+        }
+
         if (analysis.hasAssistantInOpenStep) {
           if (remainingCalls.length > 0) {
             const stepExec = await executeToolCallsInStep(
@@ -1375,6 +1678,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         for (const list of queuedBySession.values()) {
           list.sort((a, b) => a.createdAt - b.createdAt);
         }
+        await pruneHistoryLocked(openedUnit);
       })().finally(() => {
         opening = undefined;
       });
@@ -1383,12 +1687,20 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
     async submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> {
       const outcome = await runSingleTurn(input);
-      return drainFollowUps(input.sessionId, outcome);
+      const finalOutcome = await drainFollowUps(input.sessionId, outcome);
+      if (unit !== undefined) {
+        await pruneHistoryLocked(unit).catch(() => undefined);
+      }
+      return finalOutcome;
     },
 
     async resumeTurn(sessionId: SessionId, resumeOptions?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome> {
       const outcome = await runSingleResume(sessionId, resumeOptions);
-      return drainFollowUps(sessionId, outcome);
+      const finalOutcome = await drainFollowUps(sessionId, outcome);
+      if (unit !== undefined) {
+        await pruneHistoryLocked(unit).catch(() => undefined);
+      }
+      return finalOutcome;
     },
 
     async cancelTurn(sessionId: SessionId, reason = 'user'): Promise<{ readonly cancelled: boolean; readonly state?: DurableTurnState }> {
@@ -1410,6 +1722,12 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
       if (stored.status === 'awaiting_approval' && stored.pendingApproval !== undefined && stored.pendingApprovalToken !== undefined) {
         await options.approvals.cancel(stored.pendingApproval.approvalId, stored.pendingApprovalToken).catch(() => undefined);
+      }
+      if (
+        (stored.status === 'sleeping' || stored.status === 'waiting_for_event') &&
+        stored.pendingSuspension !== undefined
+      ) {
+        await options.scheduler?.cancelTask(stored.pendingSuspension.taskId).catch(() => undefined);
       }
       const handle = await options.sessionPersistence.open(sessionId, 'write');
       try {
@@ -1492,6 +1810,11 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }, delayMs);
       scheduledTimers.add(wrappedCancel);
       return wrappedCancel;
+    },
+
+    async pruneHistory(): Promise<number> {
+      const kv = assertOpen();
+      return pruneHistoryLocked(kv);
     },
 
     getTurnState(sessionId: SessionId): DurableTurnState | undefined {

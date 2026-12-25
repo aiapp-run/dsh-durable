@@ -14,7 +14,14 @@ export type DurableTraceEvent =
       readonly sessionId: SessionId;
       readonly turnId: string;
       readonly turn: number;
-      readonly status: 'completed' | 'cancelled' | 'awaiting_approval' | 'blocked_reconciliation' | 'failed';
+      readonly status:
+        | 'completed'
+        | 'cancelled'
+        | 'awaiting_approval'
+        | 'blocked_reconciliation'
+        | 'sleeping'
+        | 'waiting_for_event'
+        | 'failed';
       readonly durationMs: number;
       readonly errorCode?: string;
       readonly time: number;

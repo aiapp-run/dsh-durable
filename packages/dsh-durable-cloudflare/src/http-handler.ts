@@ -22,7 +22,11 @@ type SessionId = Parameters<SessionEventStream['publish']>[0];
 
 export interface DshDurableObjectFetchHandlerOptions {
   readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'> & {
-    readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
+    readonly approvals?: {
+      listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
+      decide: DurableToolApprovalLedger['decide'];
+      cancel: DurableToolApprovalLedger['cancel'];
+    };
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
     readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
     readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;

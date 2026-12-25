@@ -135,3 +135,67 @@ test('DurableSubagentCoordinator idempotently forks subagent across restarts and
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('DurableSubagentCoordinator enforces delegationDepth limit and drives autoRun child to wake waiting parent', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+
+  const parentId = SessionId('parent-autorun-1');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: parentId, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  const scheduler = createDurableTaskScheduler({ backend });
+  await scheduler.open();
+  const subagents = createDurableSubagentCoordinator({
+    backend,
+    durableHarness: harness,
+    sessionPersistence: sp,
+    scheduler,
+    maxDelegationDepth: 2,
+    runChild: async record => {
+      return { answer: `Completed child ${record.subagentKey}: ${record.prompt}` };
+    },
+  });
+  await subagents.open();
+
+  const depth1 = await subagents.spawn({
+    parentSessionId: parentId,
+    subagentKey: 'd1',
+    prompt: 'Level 1',
+    autoRun: true,
+  });
+  assert.equal(depth1.autoStarted, true);
+  const completed = await subagents.run(depth1.record.id);
+  assert.equal(completed.status, 'completed');
+  assert.equal(scheduler.getTask(depth1.waitTaskId!)?.status, 'resolved');
+
+  const depth2 = await subagents.spawn({
+    parentSessionId: depth1.record.childSessionId,
+    subagentKey: 'd2',
+    prompt: 'Level 2',
+  });
+  await assert.rejects(
+    () =>
+      subagents.spawn({
+        parentSessionId: depth2.record.childSessionId,
+        subagentKey: 'd3',
+        prompt: 'Level 3 exceeds maxDelegationDepth=2',
+      }),
+    RangeError,
+  );
+
+  await subagents.close();
+  await scheduler.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});

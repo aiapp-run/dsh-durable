@@ -16,6 +16,7 @@ export interface ToolApprovalRequest {
   readonly tool: string;
   readonly capability?: ToolCapability;
   readonly ttlMs?: number;
+  readonly sessionId?: string;
 }
 
 export type ToolApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired' | 'consumed';
@@ -82,7 +83,7 @@ const WAIT_OUTCOMES: Readonly<Record<Exclude<ToolApprovalStatus, 'pending'>, Too
   expired: { status: 'expired' },
 };
 
-const REQUEST_KEYS = new Set(['v', 'tool', 'capability', 'ttlMs']);
+const REQUEST_KEYS = new Set(['v', 'tool', 'capability', 'ttlMs', 'sessionId']);
 const CAPABILITY_KEYS = new Set(['v', 'kind', 'mountId']);
 const TOOL_MAX_LENGTH = 256;
 const TTL_MS_MAX = 86_400_000;
@@ -145,11 +146,16 @@ export function parseToolApprovalRequest(value: unknown): ToolApprovalRequest {
     throw invalidRequest('Tool approval ttl is not a bounded positive safe integer');
   }
   const capability = value.capability === undefined ? undefined : parseToolCapability(value.capability);
+  const sessionId = value.sessionId;
+  if (sessionId !== undefined && (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > TOOL_MAX_LENGTH)) {
+    throw invalidRequest('Tool approval sessionId is not a bounded string');
+  }
   return {
     v: TOOL_APPROVAL_PROTOCOL_VERSION,
     tool,
     ...(capability === undefined ? {} : { capability }),
     ...(ttlMs === undefined ? {} : { ttlMs }),
+    ...(sessionId === undefined ? {} : { sessionId }),
   };
 }
 
@@ -305,7 +311,7 @@ export interface DurableToolApprovalLedger {
   cancel(id: string, token: string): Promise<DurableToolApprovalGrant>;
   redeem(id: string, token: string): Promise<DurableToolApprovalGrant>;
   get(id: string): DurableToolApprovalGrant | undefined;
-  listPending(): readonly DurableToolApprovalGrant[];
+  listPending(sessionId?: string): readonly DurableToolApprovalGrant[];
   wait(id: string, token: string): Promise<ToolApprovalOutcome>;
   close(): Promise<void>;
 }
@@ -532,11 +538,15 @@ export function createDurableToolApprovalLedger(
       return entries.get(id);
     },
 
-    listPending() {
+    listPending(sessionId?: string) {
       const currentNow = now();
       const pending: DurableToolApprovalGrant[] = [];
       for (const entry of entries.values()) {
-        if (entry.status === 'pending' && (entry.expiresAt === null || entry.expiresAt > currentNow)) {
+        if (
+          entry.status === 'pending' &&
+          (entry.expiresAt === null || entry.expiresAt > currentNow) &&
+          (sessionId === undefined || entry.request.sessionId === sessionId)
+        ) {
           pending.push(entry);
         }
       }

@@ -1,4 +1,5 @@
 import { SessionId, type SessionId as SessionIdType } from '@deepseek-ai/dsh-session';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
 import type { DurableHarness } from './harness.ts';
 import { emitDurableTrace, type DurableObserver } from './observer.ts';
@@ -7,6 +8,7 @@ import type { DurableTaskScheduler } from './scheduler.ts';
 
 const SUBAGENTS_TABLE = 'subagents';
 const SUBAGENT_KEY_MAX_CHARS = 256;
+const DEFAULT_MAX_DELEGATION_DEPTH = 4;
 
 export type DurableSubagentStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -32,19 +34,26 @@ export interface DurableSubagentSpawnInput {
   readonly atSeq?: number;
   readonly waitTimeoutMs?: number;
   readonly registerWait?: boolean;
+  readonly autoRun?: boolean;
 }
 
 export interface DurableSubagentSpawnResult {
   readonly record: DurableSubagentRecord;
   readonly reused: boolean;
   readonly waitTaskId?: string;
+  readonly autoStarted?: boolean;
 }
 
 export interface DurableSubagentCoordinatorOptions {
   readonly backend: StorageBackend;
   readonly durableHarness: Pick<DurableHarness, 'forkSession'>;
+  readonly sessionPersistence?: Pick<SessionPersistence, 'stat'>;
   readonly scheduler?: Pick<DurableTaskScheduler, 'waitForEvent' | 'signalEvent'>;
   readonly observer?: DurableObserver;
+  readonly runChild?: (record: DurableSubagentRecord) => Promise<unknown>;
+  readonly maxDelegationDepth?: number;
+  readonly retentionMs?: number;
+  readonly maxHistoryRecords?: number;
   readonly unitName?: string;
   readonly now?: () => number;
 }
@@ -52,9 +61,11 @@ export interface DurableSubagentCoordinatorOptions {
 export interface DurableSubagentCoordinator {
   open(): Promise<void>;
   spawn(input: DurableSubagentSpawnInput): Promise<DurableSubagentSpawnResult>;
+  run(subagentId: string): Promise<DurableSubagentRecord>;
   complete(subagentId: string, result?: unknown): Promise<DurableSubagentRecord>;
   fail(subagentId: string, error: string): Promise<DurableSubagentRecord>;
   cancel(subagentId: string, reason?: string): Promise<DurableSubagentRecord>;
+  pruneHistory(): Promise<number>;
   get(subagentId: string): DurableSubagentRecord | undefined;
   listByParent(parentSessionId: SessionIdType): readonly DurableSubagentRecord[];
   listAll(): readonly DurableSubagentRecord[];
@@ -135,6 +146,18 @@ export function createDurableSubagentCoordinator(
   options: DurableSubagentCoordinatorOptions,
 ): DurableSubagentCoordinator {
   const unitName = options.unitName ?? 'dsh_durable_subagents';
+  const maxDelegationDepth = options.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH;
+  const retentionMs = options.retentionMs;
+  const maxHistoryRecords = options.maxHistoryRecords;
+  if (!Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1) {
+    throw new RangeError(`maxDelegationDepth must be a positive safe integer, got ${String(maxDelegationDepth)}`);
+  }
+  if (retentionMs !== undefined && (!Number.isSafeInteger(retentionMs) || retentionMs < 1)) {
+    throw new RangeError(`retentionMs must be a positive safe integer, got ${String(retentionMs)}`);
+  }
+  if (maxHistoryRecords !== undefined && (!Number.isSafeInteger(maxHistoryRecords) || maxHistoryRecords < 0)) {
+    throw new RangeError(`maxHistoryRecords must be a non-negative safe integer, got ${String(maxHistoryRecords)}`);
+  }
   const now = options.now ?? (() => Date.now());
 
   let unit: KvUnit | undefined;
@@ -142,6 +165,7 @@ export function createDurableSubagentCoordinator(
   let closed = false;
   let tail: Promise<unknown> = Promise.resolve();
   const records = new Map<string, DurableSubagentRecord>();
+  const inFlightRuns = new Map<string, Promise<DurableSubagentRecord>>();
 
   const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = tail.then(operation);
@@ -163,6 +187,38 @@ export function createDurableSubagentCoordinator(
       }
     }
     return undefined;
+  };
+
+  const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
+    if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
+    const toDelete = new Set<string>();
+    const retainedTerminal: DurableSubagentRecord[] = [];
+
+    for (const record of records.values()) {
+      if (record.status === 'running') continue;
+      if (cutoff !== undefined && record.updatedAt <= cutoff) {
+        toDelete.add(record.id);
+      } else {
+        retainedTerminal.push(record);
+      }
+    }
+
+    if (maxHistoryRecords !== undefined && retainedTerminal.length > maxHistoryRecords) {
+      retainedTerminal.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
+      const excess = retainedTerminal.length - maxHistoryRecords;
+      for (let i = 0; i < excess; i += 1) {
+        toDelete.add(retainedTerminal[i]!.id);
+      }
+    }
+
+    if (toDelete.size === 0) return 0;
+    const ids = [...toDelete];
+    await kv.deleteRecords(SUBAGENTS_TABLE, ids);
+    for (const id of ids) {
+      records.delete(id);
+    }
+    return ids.length;
   };
 
   const transition = async (
@@ -188,6 +244,7 @@ export function createDurableSubagentCoordinator(
       };
       await kv.putRecord(SUBAGENTS_TABLE, next.id, next);
       records.set(next.id, next);
+      await pruneHistoryLocked(kv);
       return next;
     });
 
@@ -239,18 +296,19 @@ export function createDurableSubagentCoordinator(
             records.set(parsed.id, parsed);
           }
         }
+        await pruneHistoryLocked(openedUnit);
       })().finally(() => {
         opening = undefined;
       });
       return opening;
     },
 
-    spawn(input: DurableSubagentSpawnInput): Promise<DurableSubagentSpawnResult> {
+    async spawn(input: DurableSubagentSpawnInput): Promise<DurableSubagentSpawnResult> {
       validateNonEmptyKey(input.subagentKey, 'subagentKey');
       if (typeof input.prompt !== 'string' || input.prompt.length === 0) {
         throw new TypeError('prompt must be a non-empty string');
       }
-      return exclusive(async () => {
+      const spawned = await exclusive(async () => {
         const kv = assertOpen();
         const existing = findByParentAndKey(input.parentSessionId, input.subagentKey);
         if (existing !== undefined) {
@@ -268,6 +326,16 @@ export function createDurableSubagentCoordinator(
             reused: true,
             ...(existing.waitTaskId !== undefined ? { waitTaskId: existing.waitTaskId } : {}),
           };
+        }
+
+        if (options.sessionPersistence !== undefined) {
+          const parentStat = await options.sessionPersistence.stat(input.parentSessionId);
+          const parentDepth = parentStat?.header.delegationDepth ?? 0;
+          if (parentDepth >= maxDelegationDepth) {
+            throw new RangeError(
+              `Subagent delegation depth limit exceeded (parent depth ${parentDepth} >= max ${maxDelegationDepth})`,
+            );
+          }
         }
 
         const id = crypto.randomUUID();
@@ -323,6 +391,59 @@ export function createDurableSubagentCoordinator(
           reused: false,
           ...(waitTaskId !== undefined ? { waitTaskId } : {}),
         };
+      });
+
+      if (input.autoRun === true && spawned.record.status === 'running' && options.runChild !== undefined) {
+        void this.run(spawned.record.id).catch(() => undefined);
+        return { ...spawned, autoStarted: true };
+      }
+      return spawned;
+    },
+
+    run(subagentId: string): Promise<DurableSubagentRecord> {
+      assertOpen();
+      const existing = records.get(subagentId);
+      if (existing === undefined) {
+        throw new RangeError(`Unknown subagent "${subagentId}"`);
+      }
+      if (existing.status !== 'running') {
+        return Promise.resolve(existing);
+      }
+      if (options.runChild === undefined) {
+        throw new Error('Subagent auto-execution requires DurableSubagentCoordinatorOptions.runChild');
+      }
+      const inFlight = inFlightRuns.get(subagentId);
+      if (inFlight !== undefined) {
+        return inFlight;
+      }
+      const runChild = options.runChild;
+      const promise = (async () => {
+        try {
+          const result = await runChild(existing);
+          const latest = records.get(subagentId);
+          if (latest === undefined || latest.status !== 'running') {
+            return latest ?? existing;
+          }
+          return await transition(subagentId, 'completed', result !== undefined ? { result } : {});
+        } catch (error) {
+          const latest = records.get(subagentId);
+          if (latest === undefined || latest.status !== 'running') {
+            return latest ?? existing;
+          }
+          const message = error instanceof Error && error.message.length > 0 ? error.message : 'subagent_run_failed';
+          return await transition(subagentId, 'failed', { error: message });
+        } finally {
+          inFlightRuns.delete(subagentId);
+        }
+      })();
+      inFlightRuns.set(subagentId, promise);
+      return promise;
+    },
+
+    pruneHistory(): Promise<number> {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        return pruneHistoryLocked(kv);
       });
     },
 

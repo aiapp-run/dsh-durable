@@ -77,6 +77,12 @@ test('DurableObserver captures fault-isolated traces and GET /introspect redacts
   const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
   await h.close();
 
+  const sid2 = SessionId('introspect-2');
+  const h2 = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid2, createdAt: 1000, isSeeded: false });
+  await h2.close();
+  // Issue an approval on a peer session to verify introspect isolates pendingApprovals by sessionId.
+  await approvals.issue({ v: 1, tool: 'peer_secret_tool', sessionId: sid2 });
+
   const paused = await runner.submitTurn({ sessionId: sid, requestId: 'req-obs-1', prompt: 'Write secret' });
   assert.equal(paused.status, 'awaiting_approval');
 
@@ -118,6 +124,7 @@ test('DurableObserver captures fault-isolated traces and GET /introspect redacts
   assert.equal(body.turn.status, 'awaiting_approval');
   assert.equal(body.queue.length, 1);
   assert.equal(body.pendingApprovals.length, 1);
+  assert.equal(serialized.includes('peer_secret_tool'), false);
   assert.equal(body.pendingTasks.length, 2); // sleep + subagent wait_for_event
   assert.equal(body.subagents.length, 1);
 

@@ -32,6 +32,9 @@ export interface NodeDurableTurnsConfig {
   readonly tools: DurableTurnToolExecutor;
   readonly requireApproval?: DurableTurnApprovalDecider;
   readonly maxSteps?: number;
+  readonly stepTimeoutMs?: number;
+  readonly retentionMs?: number;
+  readonly maxHistoryRecords?: number;
   readonly unitName?: string;
 }
 
@@ -174,7 +177,10 @@ export async function createNodeDurableRuntime(
       backend,
       alarm,
       onTaskDue: async task => {
-        if (task.kind === 'resume_turn' && turnRunner !== undefined) {
+        if (
+          (task.kind === 'resume_turn' || task.kind === 'sleep' || task.kind === 'wait_for_event') &&
+          turnRunner !== undefined
+        ) {
           await turnRunner.resumeTurn(task.sessionId).catch(() => undefined);
         }
         await options.onScheduledTaskDue?.(task);
@@ -188,7 +194,42 @@ export async function createNodeDurableRuntime(
     subagents = createDurableSubagentCoordinator({
       backend,
       durableHarness,
+      sessionPersistence,
       scheduler,
+      ...(options.turns !== undefined
+        ? {
+            runChild: async record => {
+              if (turnRunner === undefined) {
+                throw new Error('TurnRunner is not initialized');
+              }
+              const outcome = await turnRunner.submitTurn({
+                sessionId: record.childSessionId,
+                requestId: `subagent:${record.id}`,
+                prompt: record.prompt,
+              });
+              const readHandle = await sessionPersistence.open(record.childSessionId, 'read');
+              try {
+                const evs = (await readHandle.read(0)).events;
+                let text: string | undefined;
+                for (let i = evs.length - 1; i >= 0; i -= 1) {
+                  const ev = evs[i];
+                  if (ev?.type === 'assistant/message') {
+                    const joined = ev.data.message.content
+                      .map(block => (block.type === 'text' ? block.text : ''))
+                      .join('');
+                    if (joined.length > 0) {
+                      text = joined;
+                      break;
+                    }
+                  }
+                }
+                return { status: outcome.status, ...(text !== undefined ? { text } : {}) };
+              } finally {
+                await readHandle.close();
+              }
+            },
+          }
+        : {}),
       ...(options.observer !== undefined ? { observer: options.observer } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -208,6 +249,11 @@ export async function createNodeDurableRuntime(
         ...(options.observer !== undefined ? { observer: options.observer } : {}),
         ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
         ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
+        ...(options.turns.stepTimeoutMs !== undefined ? { stepTimeoutMs: options.turns.stepTimeoutMs } : {}),
+        ...(options.turns.retentionMs !== undefined ? { retentionMs: options.turns.retentionMs } : {}),
+        ...(options.turns.maxHistoryRecords !== undefined
+          ? { maxHistoryRecords: options.turns.maxHistoryRecords }
+          : {}),
         ...(options.turns.unitName !== undefined ? { unitName: options.turns.unitName } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
       });
