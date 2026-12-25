@@ -10,6 +10,7 @@ export * from './durable-policy-plugin.ts';
 export * from './harness.ts';
 export * from './session-stream.ts';
 export * from './ws-protocol.ts';
+export * from './control-plane.ts';
 export {
   RELIABILITY_EVENT_KINDS,
   RELIABILITY_JOURNAL_CAPACITY,

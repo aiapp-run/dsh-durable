@@ -5,6 +5,7 @@ import * as corePkg from '@aiapp-dsh/dsh-durable/core';
 import * as harnessPkg from '@aiapp-dsh/dsh-durable/harness';
 import * as sessionStreamPkg from '@aiapp-dsh/dsh-durable/session-stream';
 import * as wsProtocolPkg from '@aiapp-dsh/dsh-durable/ws-protocol';
+import * as controlPlanePkg from '@aiapp-dsh/dsh-durable/control-plane';
 import * as cloudflarePkg from '@aiapp-dsh/dsh-durable/cloudflare';
 import * as browserPkg from '@aiapp-dsh/dsh-durable/browser';
 import * as nodePkg from '@aiapp-dsh/dsh-durable/node';
@@ -13,6 +14,7 @@ import * as distCore from '../dist/core.js';
 import * as distHarness from '../dist/harness.js';
 import * as distSessionStream from '../dist/session-stream.js';
 import * as distWsProtocol from '../dist/ws-protocol.js';
+import * as distControlPlane from '../dist/control-plane.js';
 import * as distCloudflare from '../dist/cloudflare.js';
 import * as distBrowser from '../dist/browser.js';
 import * as distNode from '../dist/node.js';
@@ -39,6 +41,10 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
   for (const mod of [wsProtocolPkg, distWsProtocol]) {
     assert.equal(typeof mod.parseClientWsFrame, 'function');
     assert.equal(typeof mod.parseServerWsFrame, 'function');
+  }
+
+  for (const mod of [controlPlanePkg, distControlPlane]) {
+    assert.equal(typeof mod.dispatchControlPlaneRequest, 'function');
   }
 
   for (const mod of [cloudflarePkg, distCloudflare]) {

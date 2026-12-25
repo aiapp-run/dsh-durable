@@ -187,7 +187,7 @@ test('ToolReplayPolicyRegistry blocks failed and throwing billing calls until re
   await ctx.durablePolicy.toolReplay.recordResult('call-err-1', {
     isError: true,
     content: [{ type: 'text', text: 'gateway timeout' }],
-    error: { message: 'gateway timeout' },
+    error: { message: 'gateway timeout', info: { name: 'GatewayTimeoutError', code: 'GATEWAY_TIMEOUT' } },
   });
   assert.deepEqual(await ctx.durablePolicy.toolReplay.prepareExecution('call-err-1', 'charge_credits'), {
     action: 'block',
@@ -247,7 +247,28 @@ test('RequestIdempotencyStore evicts completed entries before active in-flight o
     TypeError,
   );
 
+  // Persisted read-tool error preserves error.info across backend reopen.
+  runtime.toolReplay.registerToolPolicy('read_doc', { sideEffect: 'read' });
+  await runtime.toolReplay.prepareExecution('call-read-err', 'read_doc');
+  await runtime.toolReplay.recordResult('call-read-err', {
+    isError: true,
+    content: [{ type: 'text', text: 'not found' }],
+    error: { message: 'not found', info: { name: 'NotFoundError', code: 'ENOENT' } },
+  });
   await runtime.close();
+
+  const reopened = await openDurablePolicyRuntime(backend);
+  reopened.toolReplay.registerToolPolicy('read_doc', { sideEffect: 'read' });
+  await reopened.toolReplay.prepareExecution('call-read-ok-err', 'read_doc');
+  await reopened.toolReplay.recordResult('call-read-ok-err', {
+    isError: true,
+    content: [{ type: 'text', text: 'not found' }],
+    error: { message: 'not found', info: { name: 'NotFoundError', code: 'ENOENT' } },
+  });
+  const verdict = await reopened.toolReplay.prepareExecution('call-read-err', 'read_doc');
+  assert.equal(verdict.action, 'execute');
+
+  await reopened.close();
   await backend.close();
   sql.close();
 });

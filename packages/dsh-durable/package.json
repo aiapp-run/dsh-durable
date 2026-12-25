@@ -29,6 +29,10 @@
       "types": "./dist/ws-protocol.d.ts",
       "default": "./dist/ws-protocol.js"
     },
+    "./control-plane": {
+      "types": "./dist/control-plane.d.ts",
+      "default": "./dist/control-plane.js"
+    },
     "./cloudflare": {
       "types": "./dist/cloudflare.d.ts",
       "default": "./dist/cloudflare.js"

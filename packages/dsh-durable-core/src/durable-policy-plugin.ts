@@ -88,10 +88,23 @@ function parseStoredToolResult(raw: unknown): ToolExecutionResult | undefined {
   if (!isPlainRecord(errorObj)) return undefined;
   const errorMessage = Reflect.get(errorObj, 'message');
   if (typeof errorMessage !== 'string') return undefined;
+  const errorInfo = Reflect.get(errorObj, 'info');
+  const errorInfoName = isPlainRecord(errorInfo) ? Reflect.get(errorInfo, 'name') : undefined;
+  const errorInfoCode = isPlainRecord(errorInfo) ? Reflect.get(errorInfo, 'code') : undefined;
+  const parsedInfo =
+    isPlainRecord(errorInfo) &&
+    isJsonValue(errorInfo) &&
+    typeof errorInfoName === 'string' &&
+    typeof errorInfoCode === 'string'
+      ? { ...errorInfo, name: errorInfoName, code: errorInfoCode }
+      : undefined;
   return {
     isError: true,
     content: content as ToolExecutionSuccess['content'],
-    error: { message: errorMessage },
+    error: {
+      message: errorMessage,
+      ...(parsedInfo !== undefined ? { info: parsedInfo } : {}),
+    },
   };
 }
 

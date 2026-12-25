@@ -61,6 +61,10 @@
       "types": "./dist/ws-protocol.d.ts",
       "default": "./dist/ws-protocol.js"
     },
+    "./control-plane": {
+      "types": "./dist/control-plane.d.ts",
+      "default": "./dist/control-plane.js"
+    },
     "./reliability-host": {
       "types": "./dist/reliability-host.d.ts",
       "default": "./dist/reliability-host.js"

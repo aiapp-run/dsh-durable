@@ -1,0 +1,326 @@
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session';
+import {
+  SessionAlreadyExistsError,
+  SessionAlreadyOwnedError,
+  SessionPersistenceNotFoundError,
+  type SessionPersistence,
+} from '@deepseek-ai/dsh-session-persistence';
+import type { DurablePolicyRuntime } from './durable-policy-plugin.ts';
+import type { DurableHarness } from './harness.ts';
+import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
+
+export type ControlPlaneBodyResult =
+  | { readonly ok: true; readonly value: Record<string, unknown> }
+  | { readonly ok: false; readonly status: number; readonly error: string };
+
+export interface ControlPlaneRequest {
+  readonly method: string;
+  readonly pathname: string;
+  readonly query: Readonly<Record<string, string | undefined>>;
+  readonly readJsonBody: () => Promise<ControlPlaneBodyResult>;
+}
+
+export interface ControlPlaneJsonResponse {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+export interface ControlPlaneDeps {
+  readonly sessionPersistence: SessionPersistence;
+  readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
+  readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
+  readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+  readonly now?: () => number;
+}
+
+export function parseNonNegativeSafeIntParam(
+  raw: string | null | undefined,
+  fallback: number,
+): number | undefined {
+  if (raw === null || raw === undefined) return fallback;
+  if (!/^[0-9]+$/.test(raw)) return undefined;
+  const num = Number(raw);
+  return Number.isSafeInteger(num) && num >= 0 ? num : undefined;
+}
+
+export function decodeRouteSegment(segment: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapApprovalError(error: ToolApprovalError): ControlPlaneJsonResponse {
+  switch (error.reason) {
+    case 'unknown-approval':
+      return { status: 404, body: { error: error.reason } };
+    case 'token-mismatch':
+      return { status: 403, body: { error: error.reason } };
+    case 'invalid-transition':
+    case 'already-consumed':
+    case 'not-redeemable':
+      return { status: 409, body: { error: error.reason } };
+    case 'invalid-request':
+    case 'ledger-at-capacity':
+      return { status: 400, body: { error: error.reason } };
+  }
+}
+
+/**
+ * Runtime-agnostic control-plane dispatcher shared by Cloudflare Durable Object
+ * and Node.js HTTP adapters.
+ */
+export async function dispatchControlPlaneRequest(
+  deps: ControlPlaneDeps,
+  req: ControlPlaneRequest,
+): Promise<ControlPlaneJsonResponse> {
+  const { sessionPersistence, durableHarness, approvals, policy } = deps;
+  const now = deps.now ?? (() => Date.now());
+  const segments = req.pathname.split('/').filter(Boolean);
+  const method = req.method.toUpperCase();
+
+  if (segments.length === 1 && segments[0] === 'health') {
+    if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+    return { status: 200, body: { ok: true } };
+  }
+
+  if (segments.length === 1 && segments[0] === 'sessions') {
+    if (method === 'GET') {
+      const sessions = await sessionPersistence.list();
+      return { status: 200, body: { sessions } };
+    }
+    if (method === 'POST') {
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const idRaw = Reflect.get(body.value, 'id');
+      if (typeof idRaw !== 'string' || idRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_session_id' } };
+      }
+      const createdAtRaw = Reflect.get(body.value, 'createdAt');
+      if (
+        createdAtRaw !== undefined &&
+        (typeof createdAtRaw !== 'number' || !Number.isSafeInteger(createdAtRaw) || createdAtRaw < 0)
+      ) {
+        return { status: 400, body: { error: 'invalid_created_at' } };
+      }
+      const cwdRaw = Reflect.get(body.value, 'cwd');
+      if (cwdRaw !== undefined && typeof cwdRaw !== 'string') {
+        return { status: 400, body: { error: 'invalid_cwd' } };
+      }
+      const agentPresetRaw = Reflect.get(body.value, 'agentPreset');
+      if (agentPresetRaw !== undefined && typeof agentPresetRaw !== 'string') {
+        return { status: 400, body: { error: 'invalid_agent_preset' } };
+      }
+      const createdAt = createdAtRaw ?? now();
+      try {
+        const handle = await sessionPersistence.create({
+          version: SESSION_FORMAT_VERSION,
+          id: idRaw as SessionId,
+          createdAt,
+          isSeeded: false,
+          ...(cwdRaw !== undefined ? { cwd: cwdRaw } : {}),
+          ...(agentPresetRaw !== undefined ? { agentPreset: agentPresetRaw } : {}),
+        });
+        await handle.close();
+        return { status: 201, body: { id: idRaw, createdAt } };
+      } catch (error) {
+        if (error instanceof SessionAlreadyExistsError) {
+          return { status: 409, body: { error: 'session_already_exists' } };
+        }
+        if (error instanceof TypeError || error instanceof RangeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+    return { status: 405, body: { error: 'method_not_allowed' } };
+  }
+
+  if (segments.length >= 2 && segments[0] === 'sessions') {
+    const rawSessionId = decodeRouteSegment(segments[1]!);
+    if (rawSessionId === undefined) {
+      return { status: 400, body: { error: 'invalid_session_id' } };
+    }
+    const sessionId = rawSessionId as SessionId;
+
+    if (segments.length === 2) {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      const afterSeq = parseNonNegativeSafeIntParam(req.query['afterSeq'], 0);
+      if (afterSeq === undefined) {
+        return { status: 400, body: { error: 'invalid_after_seq' } };
+      }
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const handle = await sessionPersistence.open(sessionId, 'read');
+      try {
+        const slice = await handle.read(afterSeq);
+        return { status: 200, body: { snapshot, events: slice.events } };
+      } finally {
+        await handle.close();
+      }
+    }
+
+    if (segments.length === 3 && segments[2] === 'fork') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const newSessionIdRaw = Reflect.get(body.value, 'newSessionId');
+      if (typeof newSessionIdRaw !== 'string' || newSessionIdRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_new_session_id' } };
+      }
+      const atSeqRaw = Reflect.get(body.value, 'atSeq');
+      if (atSeqRaw !== undefined && (typeof atSeqRaw !== 'number' || !Number.isSafeInteger(atSeqRaw) || atSeqRaw < 0)) {
+        return { status: 400, body: { error: 'invalid_at_seq' } };
+      }
+      const originRaw = Reflect.get(body.value, 'origin');
+      if (originRaw !== undefined && originRaw !== 'subagent' && originRaw !== 'side' && originRaw !== 'rewind') {
+        return { status: 400, body: { error: 'invalid_origin' } };
+      }
+      try {
+        const forked = await durableHarness.forkSession({
+          sourceSessionId: sessionId,
+          newSessionId: newSessionIdRaw as SessionId,
+          ...(atSeqRaw !== undefined ? { atSeq: atSeqRaw } : {}),
+          ...(originRaw !== undefined ? { origin: originRaw } : {}),
+        });
+        try {
+          return {
+            status: 201,
+            body: {
+              newSessionId: newSessionIdRaw,
+              inheritedEventCount: forked.inheritedEventCount,
+              repairedToolCalls: forked.repairedToolCalls,
+            },
+          };
+        } finally {
+          await forked.handle.close();
+        }
+      } catch (error) {
+        if (error instanceof SessionPersistenceNotFoundError) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (error instanceof SessionAlreadyExistsError) {
+          return { status: 409, body: { error: 'session_already_exists' } };
+        }
+        if (error instanceof RangeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 3 && segments[2] === 'recover') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      try {
+        const recovered = await durableHarness.recoverSession(sessionId);
+        try {
+          await recovered.applyRepair();
+          return {
+            status: 200,
+            body: {
+              sessionId,
+              interruptedToolCalls: recovered.interruptedToolCalls,
+              repaired: recovered.repairClosers.length > 0,
+            },
+          };
+        } finally {
+          await recovered.handle.close();
+        }
+      } catch (error) {
+        if (error instanceof SessionPersistenceNotFoundError) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (error instanceof SessionAlreadyOwnedError) {
+          return { status: 409, body: { error: 'session_already_owned' } };
+        }
+        throw error;
+      }
+    }
+  }
+
+  if (segments.length === 2 && segments[0] === 'approvals' && segments[1] === 'pending') {
+    if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+    if (approvals === undefined) return { status: 501, body: { error: 'approvals_unavailable' } };
+    const pending = approvals.listPending().map(grant => ({
+      id: grant.id,
+      request: grant.request,
+      status: grant.status,
+      createdAt: grant.createdAt,
+      expiresAt: grant.expiresAt,
+    }));
+    return { status: 200, body: { pending } };
+  }
+
+  if (segments.length === 3 && segments[0] === 'approvals' && (segments[2] === 'decide' || segments[2] === 'cancel')) {
+    if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+    if (approvals === undefined) return { status: 501, body: { error: 'approvals_unavailable' } };
+    const approvalId = decodeRouteSegment(segments[1]!);
+    if (approvalId === undefined) return { status: 400, body: { error: 'invalid_approval_id' } };
+
+    const body = await req.readJsonBody();
+    if (!body.ok) return { status: body.status, body: { error: body.error } };
+    const tokenRaw = Reflect.get(body.value, 'token');
+    if (typeof tokenRaw !== 'string' || tokenRaw.length === 0) {
+      return { status: 400, body: { error: 'invalid_token' } };
+    }
+
+    if (segments[2] === 'decide') {
+      const decisionRaw = Reflect.get(body.value, 'decision');
+      if (decisionRaw !== 'approve' && decisionRaw !== 'deny') {
+        return { status: 400, body: { error: 'invalid_decision' } };
+      }
+      try {
+        const updated = await approvals.decide(approvalId, tokenRaw, decisionRaw);
+        return { status: 200, body: { id: updated.id, status: updated.status } };
+      } catch (error) {
+        if (error instanceof ToolApprovalError) return mapApprovalError(error);
+        throw error;
+      }
+    }
+
+    try {
+      const updated = await approvals.cancel(approvalId, tokenRaw);
+      return { status: 200, body: { id: updated.id, status: updated.status } };
+    } catch (error) {
+      if (error instanceof ToolApprovalError) return mapApprovalError(error);
+      throw error;
+    }
+  }
+
+  if (segments.length === 2 && segments[0] === 'policy' && segments[1] === 'reconcile') {
+    if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+    if (policy === undefined) return { status: 501, body: { error: 'policy_unavailable' } };
+    const body = await req.readJsonBody();
+    if (!body.ok) return { status: body.status, body: { error: body.error } };
+
+    const callIdRaw = Reflect.get(body.value, 'callId');
+    const kindRaw = Reflect.get(body.value, 'kind');
+    const operationIdRaw = Reflect.get(body.value, 'operationId');
+    if (
+      typeof callIdRaw !== 'string' ||
+      callIdRaw.length === 0 ||
+      typeof kindRaw !== 'string' ||
+      kindRaw.length === 0 ||
+      typeof operationIdRaw !== 'string' ||
+      operationIdRaw.length === 0
+    ) {
+      return { status: 400, body: { error: 'invalid_reconcile_payload' } };
+    }
+    const contextRaw = Reflect.get(body.value, 'context');
+    try {
+      const result = await policy.reconcileToolCall(callIdRaw, kindRaw, operationIdRaw, contextRaw);
+      return { status: 200, body: { result } };
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Cannot reconcile unknown tool callId:')) {
+        return { status: 404, body: { error: 'unknown_tool_call' } };
+      }
+      throw error;
+    }
+  }
+
+  return { status: 404, body: { error: 'not_found' } };
+}
