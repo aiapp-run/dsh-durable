@@ -87,6 +87,7 @@ export interface ControlPlaneJsonResponse {
 export interface ControlPlaneDeps {
   readonly sessionPersistence: SessionPersistence & {
     deleteSession?(id: SessionId): Promise<boolean>;
+    isWriteOwned?(id: SessionId): boolean;
   };
   readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
   readonly approvals?: {
@@ -252,23 +253,30 @@ export async function dispatchControlPlaneRequest(
         if (sessionPersistence.deleteSession === undefined) {
           return { status: 501, body: { error: 'delete_session_unavailable' } };
         }
+        if (
+          sessionPersistence.isWriteOwned?.(sessionId) === true &&
+          turns?.getTurnState?.(sessionId)?.status !== 'running'
+        ) {
+          return { status: 409, body: { error: 'session_busy' } };
+        }
         await turns?.purgeSession?.(sessionId);
-        await scheduler?.purgeSession?.(sessionId);
-        await subagents?.purgeSession?.(sessionId);
-        await approvals?.purgeSession?.(sessionId);
-        await entities?.purgeSession(sessionId);
+        let deleted: boolean;
         try {
-          const deleted = await sessionPersistence.deleteSession(sessionId);
-          if (!deleted) {
-            return { status: 404, body: { error: 'session_not_found' } };
-          }
-          return { status: 200, body: { deleted: true, sessionId } };
+          deleted = await sessionPersistence.deleteSession(sessionId);
         } catch (error) {
           if (error instanceof SessionAlreadyOwnedError) {
             return { status: 409, body: { error: 'session_busy' } };
           }
           throw error;
         }
+        if (!deleted) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        await scheduler?.purgeSession?.(sessionId);
+        await subagents?.purgeSession?.(sessionId);
+        await approvals?.purgeSession?.(sessionId);
+        await entities?.purgeSession(sessionId);
+        return { status: 200, body: { deleted: true, sessionId } };
       }
       if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
       const afterSeq = parseNonNegativeSafeIntParam(req.query['afterSeq'], 0);

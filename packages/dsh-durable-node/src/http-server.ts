@@ -33,7 +33,9 @@ export interface NodeDurableHttpServerOptions {
       cancel: DurableToolApprovalLedger['cancel'];
       purgeSession?: DurableToolApprovalLedger['purgeSession'];
     };
-    readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+    readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'> & {
+      readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'>;
+    };
     readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
       purgeSession?: DurableTaskScheduler['purgeSession'];
     };

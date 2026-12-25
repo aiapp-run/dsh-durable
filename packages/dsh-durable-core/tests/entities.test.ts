@@ -288,7 +288,20 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   );
   assert.equal(busyDel.status, 409);
   assert.equal(Reflect.get(busyDel.body as object, 'error'), 'session_busy');
+  const busySessionDel = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'DELETE',
+      pathname: `/sessions/${sid}`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(busySessionDel.status, 409);
+  assert.equal(Reflect.get(busySessionDel.body as object, 'error'), 'session_busy');
   await busyHandle.close();
+  assert.notEqual(await sessionPersistence.stat(sid), undefined);
+  assert.notEqual(entityStore.get(TodoEntity, 't1', sid), undefined);
 
   const putTenantA = await dispatchControlPlaneRequest(
     { sessionPersistence, durableHarness: harness, entities: entityStore },
