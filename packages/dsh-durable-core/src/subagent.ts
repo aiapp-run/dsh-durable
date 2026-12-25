@@ -50,7 +50,8 @@ export interface DurableSubagentCoordinatorOptions {
   readonly backend: StorageBackend;
   readonly durableHarness: Pick<DurableHarness, 'forkSession'>;
   readonly sessionPersistence?: Pick<SessionPersistence, 'stat'>;
-  readonly scheduler?: Pick<DurableTaskScheduler, 'waitForEvent' | 'signalEvent'>;
+  readonly scheduler?: Pick<DurableTaskScheduler, 'waitForEvent' | 'signalEvent'> &
+    Partial<Pick<DurableTaskScheduler, 'cancelTask'>>;
   readonly observer?: DurableObserver;
   readonly runChild?: (record: DurableSubagentRecord) => Promise<unknown>;
   readonly keepAlive?: (work: Promise<unknown>) => void;
@@ -345,6 +346,7 @@ export function createDurableSubagentCoordinator(
           hasGlobal: false,
         });
         unit = openedUnit;
+        records.clear();
         if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, SUBAGENTS_TABLE)) {
           coldBootMode = 'indexed-active';
           const rawActive = indexedBackend.listActiveRecords(unitName, SUBAGENTS_TABLE);
@@ -451,7 +453,15 @@ export function createDurableSubagentCoordinator(
           updatedAt: createdAt,
         };
         indexedBackend?.setRecordActive(unitName, SUBAGENTS_TABLE, record.id, true);
-        await kv.putRecord(SUBAGENTS_TABLE, record.id, record);
+        try {
+          await kv.putRecord(SUBAGENTS_TABLE, record.id, record);
+        } catch (error) {
+          indexedBackend?.setRecordActive(unitName, SUBAGENTS_TABLE, record.id, false);
+          if (waitTaskId !== undefined) {
+            await options.scheduler?.cancelTask?.(waitTaskId).catch(() => undefined);
+          }
+          throw error;
+        }
         records.set(record.id, record);
 
         emitDurableTrace(options.observer, {

@@ -225,7 +225,7 @@ export function computeNextCronTime(cron: string | ParsedCronExpression, afterMs
   const startMs = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
   const startDate = new Date(startMs);
   const startYear = startDate.getUTCFullYear();
-  const maxYear = startYear + 5;
+  const maxYear = startYear + 8;
 
   let year = startYear;
   let month = startDate.getUTCMonth() + 1;
@@ -286,7 +286,7 @@ export function computeNextCronTime(cron: string | ParsedCronExpression, afterMs
     isFirstDay = false;
   }
 
-  throw new RangeError('Cron expression produced no matching UTC time within 5 years');
+  throw new RangeError('Cron expression produced no matching UTC time within 8 years');
 }
 
 function parseStoredTask(raw: unknown): DurableScheduledTask | undefined {
@@ -360,6 +360,14 @@ function assertValidDelayMs(delayMs: number, label: string): number {
     throw new RangeError(`${label} must be a non-negative finite number`);
   }
   return Math.trunc(delayMs);
+}
+
+function assertSafeWakeAt(currentNow: number, delayMs: number, label: string): number {
+  const wakeAt = currentNow + delayMs;
+  if (!Number.isSafeInteger(wakeAt) || wakeAt < 0) {
+    throw new RangeError(`${label} overflows safe integer timestamp`);
+  }
+  return wakeAt;
 }
 
 /**
@@ -514,6 +522,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           hasGlobal: false,
         });
         unit = openedUnit;
+        tasks.clear();
         if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, TASKS_TABLE)) {
           coldBootMode = 'indexed-active';
           const rawActive = indexedBackend.listActiveRecords(unitName, TASKS_TABLE);
@@ -554,7 +563,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         const currentNow = now();
-        const wakeAt = currentNow + safeDelay;
+        const wakeAt = assertSafeWakeAt(currentNow, safeDelay, 'delayMs');
         for (const existing of tasks.values()) {
           if (existing.kind === 'resume_turn' && existing.sessionId === sessionId && existing.status === 'pending') {
             const nextWakeAt = existing.wakeAt !== null && existing.wakeAt < wakeAt ? existing.wakeAt : wakeAt;
@@ -592,12 +601,13 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         const currentNow = now();
+        const wakeAt = assertSafeWakeAt(currentNow, safeDelay, 'delayMs');
         const created: DurableScheduledTask = {
           id: crypto.randomUUID(),
           kind: 'sleep',
           sessionId,
           status: 'pending',
-          wakeAt: currentNow + safeDelay,
+          wakeAt,
           ...(payload !== undefined ? { payload } : {}),
           createdAt: currentNow,
           updatedAt: currentNow,
@@ -623,12 +633,13 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         const currentNow = now();
+        const wakeAt = timeoutMs !== undefined ? assertSafeWakeAt(currentNow, timeoutMs, 'timeoutMs') : null;
         const created: DurableScheduledTask = {
           id: crypto.randomUUID(),
           kind: 'wait_for_event',
           sessionId,
           status: 'pending',
-          wakeAt: timeoutMs !== undefined ? currentNow + timeoutMs : null,
+          wakeAt,
           eventKey,
           createdAt: currentNow,
           updatedAt: currentNow,
@@ -670,7 +681,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         const currentNow = now();
-        const wakeAt = input.startAt ?? currentNow + input.intervalMs;
+        const wakeAt = input.startAt ?? assertSafeWakeAt(currentNow, input.intervalMs, 'intervalMs');
         if (input.key !== undefined) {
           for (const existing of tasks.values()) {
             if (existing.kind === 'interval' && existing.sessionId === sessionId && existing.scheduleKey === input.key && existing.status === 'pending') {

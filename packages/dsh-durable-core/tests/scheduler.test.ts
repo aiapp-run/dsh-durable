@@ -405,3 +405,21 @@ test('processDueTasks auto-cancels unschedulable cron task and clears host alarm
   await backend.close();
   sql.close();
 });
+
+test('scheduler guards wakeAt safe-integer overflow and computes 29 Feb across century non-leap year', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const scheduler = createDurableTaskScheduler({ backend });
+  await scheduler.open();
+  const sid = SessionId('sched-bounds');
+
+  await assert.rejects(() => scheduler.scheduleSleep(sid, Number.MAX_SAFE_INTEGER), RangeError);
+  await assert.rejects(() => scheduler.scheduleInterval(sid, { intervalMs: Number.MAX_SAFE_INTEGER }), RangeError);
+
+  const nextLeap = computeNextCronTime('0 0 29 2 *', Date.UTC(2096, 1, 29, 0, 0, 0));
+  assert.equal(nextLeap, Date.UTC(2104, 1, 29, 0, 0, 0));
+
+  await scheduler.close();
+  await backend.close();
+  sql.close();
+});

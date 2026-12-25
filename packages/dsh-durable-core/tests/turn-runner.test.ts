@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
-import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { Storage } from '@deepseek-ai/dsh-storage';
 import { openDurablePolicyRuntime } from '../src/durable-policy-plugin.ts';
 import { createDurableHarness } from '../src/harness.ts';
@@ -161,45 +161,71 @@ test('DurableTurnRunner blocks crashed billing tool on resume, avoids re-executi
     const approvals1 = createDurableToolApprovalLedger(backend1);
     await approvals1.open();
     const harness1 = createDurableHarness({ sessionPersistence: sp1, policy: policy1, approvals: approvals1 });
+    // Simulate an abrupt process crash right after persisting tool/call + in-flight toolReplay + running turn record.
     const h = await sp1.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+    await h.append([
+      { type: 'turn/start', seq: SessionSeq(0), time: 1001, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 1001,
+        surfaceOp: 'append',
+        data: {
+          id: 'u-crash-1' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Charge 10' }],
+          source: { kind: 'user' },
+        },
+      },
+      { type: 'step/start', seq: SessionSeq(2), time: 1002, data: { turn: 1, step: 1 } },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(3),
+        time: 1003,
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [],
+          message: {
+            id: 'a-crash-1' as never,
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: 'call-bill-crash' as never, name: 'charge_credits', arguments: '{"amount":10}' }],
+            source: { kind: 'model', provider: 'mock', model: 'mock' },
+          },
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: SessionSeq(4),
+        time: 1003,
+        data: {
+          turn: 1,
+          step: 1,
+          callId: 'call-bill-crash' as never,
+          name: 'charge_credits',
+          arguments: '{"amount":10}',
+        },
+      },
+    ]);
     await h.close();
 
-    let execCount = 0;
-    const runner1 = createDurableTurnRunner({
-      backend: backend1,
-      sessionPersistence: sp1,
-      durableHarness: harness1,
-      policy: policy1,
-      approvals: approvals1,
-      model: {
-        async generateStep() {
-          return {
-            text: 'Charging account',
-            toolCalls: [{ callId: 'call-bill-crash', name: 'charge_credits', arguments: '{"amount":10}' }],
-          };
-        },
-      },
-      tools: {
-        async execute() {
-          execCount += 1;
-          throw new Error('simulated worker crash mid-billing');
-        },
-      },
-    });
-    await runner1.open();
+    await policy1.requests.begin('req-bill-1', 'Charge 10');
     policy1.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
-    await assert.rejects(
-      () => runner1.submitTurn({ sessionId: sid, requestId: 'req-bill-1', prompt: 'Charge 10' }),
-      /simulated worker crash/,
-    );
-    assert.equal(execCount, 1);
+    await policy1.toolReplay.prepareExecution('call-bill-crash', 'charge_credits', sid);
 
-    // Close runner1 and put turn status back to running as if the process died abruptly before writing failed status.
-    await runner1.close();
     const unit = await backend1.kv.open({ name: 'dsh_durable_turns', version: 1, tables: ['turns'], hasGlobal: false });
-    const snap = await unit.loadAll();
-    const existing = snap.tables['turns']?.[sid] as Record<string, unknown>;
-    await unit.putRecord('turns', sid, { ...existing, status: 'running', errorCode: undefined });
+    await unit.putRecord('turns', sid, {
+      turnId: 'turn-crash-1',
+      requestId: 'req-bill-1',
+      sessionId: sid,
+      turn: 1,
+      step: 1,
+      status: 'running',
+      prompt: 'Charge 10',
+      createdAt: 1001,
+      updatedAt: 1003,
+    });
     await unit.close();
 
     await approvals1.close();
@@ -753,8 +779,12 @@ test('DurableTurnRunner supports sleep and waitForEvent suspension across restar
       now: () => fakeNow,
       model: {
         async generateStep({ step, events }) {
-          if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('hang forever'))) {
+          const lastUser = [...events].reverse().find(e => e.type === 'user/message');
+          if (lastUser !== undefined && JSON.stringify(lastUser).includes('hang forever')) {
             return new Promise<never>(() => {});
+          }
+          if (lastUser !== undefined && !JSON.stringify(lastUser).includes('Wait hook')) {
+            return { text: 'Ok.' };
           }
           if (step === 1) {
             return {
@@ -785,12 +815,27 @@ test('DurableTurnRunner supports sleep and waitForEvent suspension across restar
     const resumed = await runnerWait.resumeTurn(sidWait);
     assert.equal(resumed.status, 'completed');
 
-    // Hard stepTimeoutMs aborts hanging model adapter that ignores AbortSignal, marks failed, and frees session lock.
+    // Hard stepTimeoutMs aborts hanging model adapter that ignores AbortSignal, closes open turn, and frees session lock.
     await assert.rejects(
       () => runnerWait.submitTurn({ sessionId: sidWait, requestId: 'req-hang-1', prompt: 'hang forever' }),
       TurnStepTimeoutError,
     );
     assert.equal(runnerWait.getTurnState(sidWait)?.status, 'failed');
+
+    // Subsequent turn on the same session succeeds cleanly without TurnAlreadyActiveError,
+    // and close() -> open() does not duplicate queued inputs.
+    await runnerWait.enqueueInput({ sessionId: sidWait, requestId: 'q-reopen', prompt: 'queued before reopen' });
+    await runnerWait.close();
+    await runnerWait.open();
+    assert.equal(runnerWait.listQueue(sidWait).length, 1);
+
+    const afterTimeout = await runnerWait.submitTurn({
+      sessionId: sidWait,
+      requestId: 'req-after-timeout',
+      prompt: 'Recover after timeout',
+    });
+    assert.equal(afterTimeout.status, 'completed');
+    assert.equal(runnerWait.listQueue(sidWait).length, 0);
 
     await runnerWait.close();
     await scheduler2.close();

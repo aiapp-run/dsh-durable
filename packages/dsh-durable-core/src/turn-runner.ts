@@ -1643,6 +1643,53 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     return cancelledRecord;
   };
 
+  const closeFailedOpenTurn = async (
+    handle: SessionHandle,
+    record: StoredTurnRecord,
+    error: unknown,
+    errorCode: string,
+  ): Promise<void> => {
+    const events = (await handle.read(0)).events;
+    const analysis = analyzeOpenLog(events);
+    if (analysis.openTurn === null && analysis.openStep === null) {
+      return;
+    }
+    let seq = events.length;
+    const endTime = now();
+    const errorMessage = error instanceof Error && error.message.length > 0 ? error.message : errorCode;
+    const closers: SessionEvent[] = [];
+    if (analysis.openStep !== null) {
+      for (const call of analysis.unansweredCalls) {
+        const failedResult: ToolExecutionResult = {
+          isError: true,
+          content: [{ type: 'text', text: `Tool call ${call.name} failed before completion (${errorCode}).` }],
+          error: {
+            message: errorMessage,
+            info: { name: errorCode, code: errorCode },
+          },
+        };
+        closers.push(buildToolResultEvent(seq++, endTime, record.turn, analysis.openStep, call.callId, failedResult));
+      }
+      closers.push({
+        type: 'step/end',
+        seq: SessionSeq(seq++),
+        time: endTime,
+        data: { turn: record.turn, step: analysis.openStep },
+      });
+    }
+    if (analysis.openTurn !== null) {
+      closers.push({
+        type: 'turn/end',
+        seq: SessionSeq(seq++),
+        time: endTime,
+        data: { turn: analysis.openTurn, reason: { kind: 'error', error: { message: errorMessage, code: errorCode } } },
+      });
+    }
+    if (closers.length > 0) {
+      await appendAndFlush(handle, closers);
+    }
+  };
+
   const runSingleTurn = async (input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> => {
       assertOpen();
       if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
@@ -1764,10 +1811,20 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           !(error instanceof SessionAlreadyOwnedError) &&
           !(error instanceof TurnAlreadyActiveError)
         ) {
+          if (handle !== undefined) {
+            await closeFailedOpenTurn(handle, currentRecord, error, errorCode).catch(() => undefined);
+          }
           const failedAt = now();
           await saveRecord({
             ...currentRecord,
             status: 'failed',
+            pendingApproval: undefined,
+            pendingApprovalToken: undefined,
+            pendingArguments: undefined,
+            pendingSuspension: undefined,
+            pendingRetryTaskId: undefined,
+            nextRetryAt: undefined,
+            blockedCallId: undefined,
             errorCode,
             updatedAt: failedAt,
           }).catch(() => undefined);
@@ -1989,10 +2046,20 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         }
         const errorCode =
           error instanceof Error && error.name.length > 0 ? error.name : 'turn_resume_failed';
+        if (handle !== undefined) {
+          await closeFailedOpenTurn(handle, currentRecord, error, errorCode).catch(() => undefined);
+        }
         const failedAt = now();
         currentRecord = await saveRecord({
           ...currentRecord,
           status: 'failed',
+          pendingApproval: undefined,
+          pendingApprovalToken: undefined,
+          pendingArguments: undefined,
+          pendingSuspension: undefined,
+          pendingRetryTaskId: undefined,
+          nextRetryAt: undefined,
+          blockedCallId: undefined,
           errorCode,
           updatedAt: failedAt,
         }).catch(() => currentRecord);
@@ -2049,6 +2116,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           hasGlobal: false,
         });
         unit = openedUnit;
+        records.clear();
+        queuedBySession.clear();
         let rawQueue: Readonly<Record<string, unknown>>;
         if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, TURNS_TABLE)) {
           coldBootMode = 'indexed-active';
