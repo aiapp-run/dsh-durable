@@ -16,6 +16,7 @@ Pair with `DshDurableObjectHarness` (or `createDshDurableObjectRuntime` for full
 3. Call `runtime.hibernate({ keepWakeup })` (or `harness.confirmWakeup()` + `harness.flush()`) before yielding to hibernation when timers/pending work exist.
 4. Call `harness.flush()` on graceful shutdown (`createDshDurableObjectRuntime` wires `onFlush` to `sessionPersistence.flush()`).
 5. When `state.acceptWebSocket` and `state.getWebSockets` are present on `state`, `createDshDurableObjectRuntime` exposes `runtime.websocketBridge` (`createHibernatableSessionBridge`) wired to `runtime.durableHarness` and `runtime.durableHarness.events` (`SessionEventStream`).
+6. Pair `runtime` with `createDshDurableObjectFetchHandler({ runtime })` to serve `/health`, `/sessions`, `/sessions/:id`, `/sessions/:id/ws` (WebSocket upgrade with `?afterSeq=`), `/sessions/:id/fork`, and `/sessions/:id/recover`.
 
 ## Node SQLite (`@aiapp-dsh/dsh-durable-node`)
 

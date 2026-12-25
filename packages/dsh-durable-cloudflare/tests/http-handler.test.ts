@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import test from 'node:test';
+import type { DurableObjectStorage, WebSocket as CfWebSocket } from '@cloudflare/workers-types';
+import type { DurableSqlHandle, DurableSqlValue } from '@aiapp-dsh/dsh-durable-core';
+import { createDshDurableObjectRuntime } from '../src/do-harness.ts';
+import { createDshDurableObjectFetchHandler } from '../src/http-handler.ts';
+
+function createTestSql(): DurableSqlHandle & { close(): void } {
+  const db = new DatabaseSync(':memory:');
+  return {
+    sql: {
+      exec<T extends Record<string, DurableSqlValue> = Record<string, DurableSqlValue>>(
+        query: string,
+        ...bindings: unknown[]
+      ) {
+        const stmt = db.prepare(query);
+        const rows = stmt.all(...(bindings as SQLInputValue[])) as T[];
+        return { toArray: () => rows };
+      },
+    },
+    transactionSync<T>(closure: () => T): T {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = closure();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    sync: async () => {},
+    close: () => db.close(),
+  };
+}
+
+test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover, and ws upgrade safely', async () => {
+  const sql = createTestSql();
+  const kvMap = new Map<string, unknown>();
+  const storage = {
+    sql: sql.sql,
+    transactionSync: sql.transactionSync,
+    sync: sql.sync,
+    get: async (k: string) => kvMap.get(k),
+    put: async (k: string, v: unknown) => {
+      kvMap.set(k, v);
+    },
+    delete: async (k: string) => kvMap.delete(k),
+    list: async () => new Map<string, unknown>(),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  } as unknown as DurableObjectStorage;
+
+  const sockets = new Map<CfWebSocket, string[]>();
+  const runtime = await createDshDurableObjectRuntime({
+    state: {
+      blockConcurrencyWhile: fn => fn(),
+      waitUntil: () => {},
+      acceptWebSocket(ws, tags = []) {
+        sockets.set(ws, [...tags]);
+      },
+      getWebSockets(tag) {
+        if (tag === undefined) return [...sockets.keys()];
+        return [...sockets.entries()].filter(([, t]) => t.includes(tag)).map(([ws]) => ws);
+      },
+    },
+    storage,
+  });
+
+  const sessHandle = await runtime.sessionPersistence.create({
+    version: 4,
+    id: 'http-sess-1' as never,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await sessHandle.append([{ type: 'turn/start', seq: 0 as never, time: 1001, data: { turn: 1 } }]);
+  await sessHandle.close();
+
+  const sentFrames: unknown[] = [];
+  const upgradedClients: CfWebSocket[] = [];
+  const handler = createDshDurableObjectFetchHandler({
+    runtime,
+    maxBodyBytes: 256,
+    createWebSocketPair() {
+      let attachment: unknown = null;
+      const server = {
+        send(data: string) {
+          sentFrames.push(JSON.parse(data));
+        },
+        serializeAttachment(v: unknown) {
+          attachment = structuredClone(v);
+        },
+        deserializeAttachment() {
+          return attachment === null ? null : structuredClone(attachment);
+        },
+      } as unknown as CfWebSocket;
+      const client = { id: 'client-ws' } as unknown as CfWebSocket;
+      return { client, server };
+    },
+    createUpgradeResponse(client) {
+      upgradedClients.push(client);
+      return new Response(JSON.stringify({ upgraded: true }), { status: 200 });
+    },
+  });
+
+  const call = (path: string, init?: RequestInit) => handler(new Request(`https://do.test${path}`, init));
+
+  const health = await call('/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await health.json(), { ok: true });
+
+  const listRes = await call('/sessions');
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as { sessions: unknown[] };
+  assert.equal(listBody.sessions.length, 1);
+
+  const getRes = await call('/sessions/http-sess-1?afterSeq=0');
+  assert.equal(getRes.status, 200);
+  const getBody = (await getRes.json()) as { events: unknown[] };
+  assert.equal(getBody.events.length, 1);
+
+  assert.equal((await call('/sessions/http-sess-1/ws')).status, 426);
+  assert.equal((await call('/sessions/missing/ws', { headers: { upgrade: 'websocket' } })).status, 404);
+
+  const wsRes = await call('/sessions/http-sess-1/ws?afterSeq=0', { headers: { upgrade: 'websocket' } });
+  assert.equal(wsRes.status, 200);
+  assert.equal(upgradedClients.length, 1);
+  assert.equal(sentFrames.length, 2);
+
+  // Fork session via POST /sessions/:id/fork.
+  const forkRes = await call('/sessions/http-sess-1/fork', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ newSessionId: 'http-child-1' }),
+  });
+  assert.equal(forkRes.status, 201);
+  assert.deepEqual(await forkRes.json(), {
+    newSessionId: 'http-child-1',
+    inheritedEventCount: 1,
+    repairedToolCalls: 0,
+  });
+
+  // Duplicate fork returns 409; oversized body returns 413; bad method returns 405.
+  assert.equal(
+    (
+      await call('/sessions/http-sess-1/fork', {
+        method: 'POST',
+        body: JSON.stringify({ newSessionId: 'http-child-1' }),
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await call('/sessions/http-sess-1/fork', {
+        method: 'POST',
+        body: JSON.stringify({ newSessionId: 'x'.repeat(300) }),
+      })
+    ).status,
+    413,
+  );
+  assert.equal((await call('/health', { method: 'POST' })).status, 405);
+
+  // Recover open parent turn via POST /sessions/:id/recover.
+  const recoverRes = await call('/sessions/http-sess-1/recover', { method: 'POST' });
+  assert.equal(recoverRes.status, 200);
+  assert.deepEqual(await recoverRes.json(), {
+    sessionId: 'http-sess-1',
+    interruptedToolCalls: 0,
+    repaired: true,
+  });
+
+  await runtime.hibernate();
+  sql.close();
+});

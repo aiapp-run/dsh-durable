@@ -116,3 +116,75 @@ test('createDurableSessionClient deduplicates events, reconnects with session/re
   assert.ok(states.includes('reconnecting'));
   assert.equal(states[states.length - 1], 'closed');
 });
+
+test('createDurableSessionClient supports explicit rewind requestResume(0), dynamic url(nextSeq), and retryable createSocket errors', async () => {
+  const seenUrls: string[] = [];
+  const sockets: FakeClientSocket[] = [];
+  const receivedSeqs: number[] = [];
+  let failNextSocket = false;
+
+  const client = createDurableSessionClient({
+    url: cursor => {
+      const built = `wss://example.test/sessions/s1/ws?afterSeq=${cursor}`;
+      seenUrls.push(built);
+      return built;
+    },
+    initialReconnectDelayMs: 5,
+    maxReconnectDelayMs: 15,
+    createSocket: () => {
+      if (failNextSocket) {
+        failNextSocket = false;
+        throw new Error('transient socket constructor failure');
+      }
+      const sock = new FakeClientSocket();
+      sockets.push(sock);
+      return sock;
+    },
+    onEvent(ev) {
+      receivedSeqs.push(ev.seq);
+    },
+  });
+
+  assert.equal(seenUrls[0], 'wss://example.test/sessions/s1/ws?afterSeq=0');
+  sockets[0]!.emit('open', {});
+  sockets[0]!.emit('message', {
+    data: JSON.stringify({
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+    }),
+  });
+  assert.equal(client.nextSeq, 1);
+
+  // Explicit rewind to 0 sends session/resume and resets nextSeq so seq 0 can be replayed.
+  assert.equal(client.requestResume(0), true);
+  assert.equal(client.nextSeq, 0);
+  assert.deepEqual(sockets[0]!.sent, [{ type: 'session/resume', afterSeq: 0 }]);
+
+  sockets[0]!.emit('message', {
+    data: JSON.stringify({
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+    }),
+  });
+  assert.deepEqual(receivedSeqs, [0, 0]);
+  assert.equal(client.nextSeq, 1);
+
+  // Drop socket and fail the first retry's createSocket(); client must keep retrying and pass afterSeq=1.
+  failNextSocket = true;
+  sockets[0]!.emit('close', {});
+  // While disconnected, requestResume(0) returns false and must NOT mutate nextSeq.
+  assert.equal(client.requestResume(0), false);
+  assert.equal(client.nextSeq, 1);
+
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(sockets.length, 2);
+  assert.equal(seenUrls[seenUrls.length - 1], 'wss://example.test/sessions/s1/ws?afterSeq=1');
+
+  sockets[1]!.emit('open', {});
+  // Dynamic URL defaults sendResumeOnReconnect to false so upgrade ?afterSeq=1 is not duplicated.
+  assert.deepEqual(sockets[1]!.sent, []);
+
+  client.close();
+});

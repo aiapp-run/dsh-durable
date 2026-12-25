@@ -22,11 +22,12 @@ export interface DurableWebSocketLike {
 }
 
 export interface DurableSessionClientOptions {
-  readonly url: string;
+  readonly url: string | ((nextSeq: number) => string);
   readonly initialAfterSeq?: number;
   readonly createSocket?: (url: string) => DurableWebSocketLike;
   readonly maxFrameBytes?: number;
   readonly reconnect?: boolean;
+  readonly sendResumeOnReconnect?: boolean;
   readonly initialReconnectDelayMs?: number;
   readonly maxReconnectDelayMs?: number;
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
@@ -72,8 +73,12 @@ function extractMessageData(event: unknown): string | ArrayBuffer | undefined {
  * and monotonic `seq` deduplication.
  */
 export function createDurableSessionClient(options: DurableSessionClientOptions): DurableSessionClient {
-  if (typeof options.url !== 'string' || options.url.trim().length === 0) {
-    throw new TypeError('DurableSessionClient requires a non-empty url');
+  if (typeof options.url === 'string') {
+    if (options.url.trim().length === 0) {
+      throw new TypeError('DurableSessionClient requires a non-empty url');
+    }
+  } else if (typeof options.url !== 'function') {
+    throw new TypeError('DurableSessionClient requires a url string or builder function');
   }
   const initialAfterSeq = options.initialAfterSeq ?? 0;
   if (!Number.isSafeInteger(initialAfterSeq) || initialAfterSeq < 0) {
@@ -84,6 +89,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     throw new RangeError(`maxFrameBytes must be a positive safe integer, got ${String(maxFrameBytes)}`);
   }
   const reconnectEnabled = options.reconnect ?? true;
+  const sendResumeOnReconnect = options.sendResumeOnReconnect ?? typeof options.url === 'string';
   const initialDelayMs = options.initialReconnectDelayMs ?? 250;
   const maxDelayMs = options.maxReconnectDelayMs ?? 10_000;
   if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0) {
@@ -110,6 +116,14 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let currentSocket: DurableWebSocketLike | undefined;
   let detachSocketListeners: (() => void) | undefined;
+
+  const resolveUrl = (cursor: number): string => {
+    const resolved = typeof options.url === 'function' ? options.url(cursor) : options.url;
+    if (typeof resolved !== 'string' || resolved.trim().length === 0) {
+      throw new TypeError('DurableSessionClient url builder must return a non-empty string');
+    }
+    return resolved;
+  };
 
   const setState = (next: DurableSessionClientState): void => {
     if (state === next) return;
@@ -152,19 +166,28 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
       if (!closed) {
-        connect();
+        connect(true);
       }
     }, delay);
     tryUnrefTimer(reconnectTimer);
   };
 
-  const connect = (): void => {
+  const connect = (isRetry: boolean): void => {
     if (closed) return;
     detachSocketListeners?.();
     detachSocketListeners = undefined;
 
     setState(hasConnectedOnce ? 'reconnecting' : 'connecting');
-    const ws = createSocket(options.url);
+    let ws: DurableWebSocketLike;
+    try {
+      ws = createSocket(resolveUrl(nextSeq));
+    } catch (error) {
+      if (isRetry) {
+        scheduleReconnect();
+        return;
+      }
+      throw error;
+    }
     currentSocket = ws;
 
     const onOpen = (): void => {
@@ -173,7 +196,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       hasConnectedOnce = true;
       reconnectAttempt = 0;
       setState('connected');
-      if (isReconnect) {
+      if (isReconnect && sendResumeOnReconnect) {
         sendFrame({ type: 'session/resume', afterSeq: nextSeq });
       }
     };
@@ -259,7 +282,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     };
   };
 
-  connect();
+  connect(false);
 
   return {
     get state() {
@@ -276,10 +299,11 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       if (!Number.isSafeInteger(targetSeq) || targetSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(targetSeq)}`);
       }
-      if (targetSeq > nextSeq) {
+      const sent = sendFrame({ type: 'session/resume', afterSeq: targetSeq });
+      if (sent && afterSeq !== undefined) {
         nextSeq = targetSeq;
       }
-      return sendFrame({ type: 'session/resume', afterSeq: targetSeq });
+      return sent;
     },
     close() {
       if (closed) return;

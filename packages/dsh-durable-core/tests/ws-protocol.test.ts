@@ -82,4 +82,16 @@ test('parseServerWsFrame validates all server frames and rejects malformed paylo
 
   assert.equal(parseServerWsFrame(JSON.stringify({ type: 'error', code: 'UNKNOWN', message: 'x' })).ok, false);
   assert.equal(parseServerWsFrame(JSON.stringify({ type: 'session/caught_up', sessionId: '', nextSeq: 0 })).ok, false);
+  assert.equal(
+    parseServerWsFrame(JSON.stringify({ type: 'harness/event', event: { kind: 'session_forked', newSessionId: 'c1', inheritedEventCount: 1 } })).ok,
+    false,
+  );
+  assert.equal(
+    parseServerWsFrame(JSON.stringify({ type: 'harness/event', event: { kind: 'request_failed', requestId: 'r1' } })).ok,
+    false,
+  );
+  assert.equal(
+    parseServerWsFrame(JSON.stringify({ type: 'harness/event', event: { kind: 'session_recovered', sessionId: 's1', repairedToolCalls: -1 } })).ok,
+    false,
+  );
 });

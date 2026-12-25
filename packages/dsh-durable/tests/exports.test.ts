@@ -45,6 +45,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
     assert.equal(typeof mod.createDshDurableObjectRuntime, 'function');
     assert.equal(typeof mod.adaptCloudflareDurableStorage, 'function');
     assert.equal(typeof mod.createHibernatableSessionBridge, 'function');
+    assert.equal(typeof mod.createDshDurableObjectFetchHandler, 'function');
   }
 
   for (const mod of [browserPkg, distBrowser]) {

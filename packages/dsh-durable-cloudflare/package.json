@@ -23,6 +23,10 @@
     "./websocket-bridge": {
       "types": "./dist/websocket-bridge.d.ts",
       "default": "./dist/websocket-bridge.js"
+    },
+    "./http-handler": {
+      "types": "./dist/http-handler.d.ts",
+      "default": "./dist/http-handler.js"
     }
   },
   "dependencies": {

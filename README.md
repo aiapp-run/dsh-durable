@@ -17,7 +17,7 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 | --- | --- | --- |
 | [`@aiapp-dsh/dsh-durable`](./packages/dsh-durable) | Unified entrypoint package: root `.` / `./core` / `./harness` / `./session-stream` / `./ws-protocol` re-export runtime-agnostic core; `./cloudflare`, `./browser`, `./node` expose runtime adapters | Any JS/TS runtime |
 | [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, `SessionEventStream`, `ws-protocol`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin, reliability state machines | Any JS/TS runtime |
-| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage`, `createDshDurableObjectRuntime`, and `createHibernatableSessionBridge` (SQLite + Alarm + Hibernatable WebSockets) | Cloudflare Workers / Durable Objects |
+| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage`, `createDshDurableObjectRuntime`, `createHibernatableSessionBridge`, & `createDshDurableObjectFetchHandler` | Cloudflare Workers / Durable Objects |
 | [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks (`acquireBrowserStorageLock`), IndexedDB KV (`createIndexedDbKvHandle`), & reconnecting WebSocket client (`createDurableSessionClient`) | Browser / WebWorker |
 | [`@aiapp-dsh/dsh-durable-node`](./packages/dsh-durable-node) | `createNodeSqliteHandle` (WAL `node:sqlite`), SQLite KV, and `createNodeDurableRuntime` | Node.js (>=22.5) |
 

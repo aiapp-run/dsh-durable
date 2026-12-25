@@ -41,6 +41,80 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return true;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseHarnessEvent(raw: unknown): DurableHarnessEvent | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const kind = Reflect.get(raw, 'kind');
+  if (typeof kind !== 'string' || !VALID_HARNESS_EVENT_KINDS.has(kind)) return undefined;
+
+  switch (kind) {
+    case 'request_admitted':
+    case 'request_completed': {
+      const requestId = Reflect.get(raw, 'requestId');
+      const sessionId = Reflect.get(raw, 'sessionId');
+      if (!isNonEmptyString(requestId)) return undefined;
+      if (sessionId !== undefined && !isNonEmptyString(sessionId)) return undefined;
+      return {
+        kind,
+        requestId,
+        ...(sessionId !== undefined ? { sessionId: sessionId as SessionId } : {}),
+      };
+    }
+    case 'request_failed': {
+      const requestId = Reflect.get(raw, 'requestId');
+      const errorCode = Reflect.get(raw, 'errorCode');
+      const sessionId = Reflect.get(raw, 'sessionId');
+      if (!isNonEmptyString(requestId) || !isNonEmptyString(errorCode)) return undefined;
+      if (sessionId !== undefined && !isNonEmptyString(sessionId)) return undefined;
+      return {
+        kind,
+        requestId,
+        errorCode,
+        ...(sessionId !== undefined ? { sessionId: sessionId as SessionId } : {}),
+      };
+    }
+    case 'session_forked': {
+      const sourceSessionId = Reflect.get(raw, 'sourceSessionId');
+      const newSessionId = Reflect.get(raw, 'newSessionId');
+      const inheritedEventCount = Reflect.get(raw, 'inheritedEventCount');
+      if (
+        !isNonEmptyString(sourceSessionId) ||
+        !isNonEmptyString(newSessionId) ||
+        !isNonNegativeSafeInt(inheritedEventCount)
+      ) {
+        return undefined;
+      }
+      return {
+        kind,
+        sourceSessionId: sourceSessionId as SessionId,
+        newSessionId: newSessionId as SessionId,
+        inheritedEventCount,
+      };
+    }
+    case 'session_recovered': {
+      const sessionId = Reflect.get(raw, 'sessionId');
+      const repairedToolCalls = Reflect.get(raw, 'repairedToolCalls');
+      if (!isNonEmptyString(sessionId) || !isNonNegativeSafeInt(repairedToolCalls)) {
+        return undefined;
+      }
+      return {
+        kind,
+        sessionId: sessionId as SessionId,
+        repairedToolCalls,
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
 export function decodeWsFrameText(
   message: string | ArrayBuffer,
   maxFrameBytes: number = DEFAULT_WS_MAX_FRAME_BYTES,
@@ -182,19 +256,15 @@ export function parseServerWsFrame(
   }
 
   if (type === 'harness/event') {
-    const event = Reflect.get(json.record, 'event');
-    if (!isPlainRecord(event)) {
+    const parsedEvent = parseHarnessEvent(Reflect.get(json.record, 'event'));
+    if (parsedEvent === undefined) {
       return { ok: false, code: 'INVALID_FRAME', message: 'Invalid harness/event frame' };
-    }
-    const kind = Reflect.get(event, 'kind');
-    if (typeof kind !== 'string' || !VALID_HARNESS_EVENT_KINDS.has(kind)) {
-      return { ok: false, code: 'INVALID_FRAME', message: 'Unknown harness/event kind' };
     }
     return {
       ok: true,
       frame: {
         type: 'harness/event',
-        event: event as DurableHarnessEvent,
+        event: parsedEvent,
       },
     };
   }
