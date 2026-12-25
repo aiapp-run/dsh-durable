@@ -173,6 +173,8 @@ export function createDurableSubagentCoordinator(
   const inFlightRuns = new Map<string, Promise<DurableSubagentRecord>>();
 
   const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+  let coldBootMode: 'indexed-active' | 'full-scan' | undefined;
+  let coldBootLoadedRows: number | undefined;
 
   const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = tail.then(operation);
@@ -233,6 +235,14 @@ export function createDurableSubagentCoordinator(
 
   const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
     if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    if (
+      indexedBackend !== undefined &&
+      retentionMs === undefined &&
+      maxHistoryRecords !== undefined &&
+      indexedBackend.countRecords(unitName, SUBAGENTS_TABLE) - records.size <= maxHistoryRecords
+    ) {
+      return 0;
+    }
     const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
     const toDelete = new Set<string>();
     const retainedTerminal: DurableSubagentRecord[] = [];
@@ -285,6 +295,7 @@ export function createDurableSubagentCoordinator(
         updatedAt: now(),
       };
       await kv.putRecord(SUBAGENTS_TABLE, next.id, next);
+      indexedBackend?.setRecordActive(unitName, SUBAGENTS_TABLE, next.id, false);
       if (indexedBackend !== undefined) {
         records.delete(next.id);
       } else {
@@ -334,12 +345,32 @@ export function createDurableSubagentCoordinator(
           hasGlobal: false,
         });
         unit = openedUnit;
-        const snapshot = await openedUnit.loadAll();
-        const rawTable = snapshot.tables[SUBAGENTS_TABLE] ?? {};
-        for (const raw of Object.values(rawTable)) {
-          const parsed = parseStoredSubagent(raw);
-          if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'running')) {
-            records.set(parsed.id, parsed);
+        if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, SUBAGENTS_TABLE)) {
+          coldBootMode = 'indexed-active';
+          const rawActive = indexedBackend.listActiveRecords(unitName, SUBAGENTS_TABLE);
+          const entries = Object.entries(rawActive);
+          coldBootLoadedRows = entries.length;
+          for (const [key, raw] of entries) {
+            const parsed = parseStoredSubagent(raw);
+            if (parsed !== undefined && parsed.status === 'running') {
+              records.set(parsed.id, parsed);
+            } else {
+              indexedBackend.setRecordActive(unitName, SUBAGENTS_TABLE, key, false);
+            }
+          }
+        } else {
+          coldBootMode = 'full-scan';
+          const snapshot = await openedUnit.loadAll();
+          const rawTable = snapshot.tables[SUBAGENTS_TABLE] ?? {};
+          coldBootLoadedRows = Object.keys(rawTable).length;
+          for (const raw of Object.values(rawTable)) {
+            const parsed = parseStoredSubagent(raw);
+            if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'running')) {
+              records.set(parsed.id, parsed);
+            }
+          }
+          if (indexedBackend !== undefined) {
+            await indexedBackend.markActiveIndexInitialized(unitName, SUBAGENTS_TABLE, [...records.keys()]);
           }
         }
         await pruneHistoryLocked(openedUnit);
@@ -419,6 +450,7 @@ export function createDurableSubagentCoordinator(
           createdAt,
           updatedAt: createdAt,
         };
+        indexedBackend?.setRecordActive(unitName, SUBAGENTS_TABLE, record.id, true);
         await kv.putRecord(SUBAGENTS_TABLE, record.id, record);
         records.set(record.id, record);
 
@@ -534,6 +566,8 @@ export function createDurableSubagentCoordinator(
       return {
         activeCount: records.size,
         storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, SUBAGENTS_TABLE) : records.size,
+        ...(coldBootMode !== undefined ? { coldBootMode } : {}),
+        ...(coldBootLoadedRows !== undefined ? { coldBootLoadedRows } : {}),
       };
     },
 

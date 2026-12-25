@@ -140,6 +140,8 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
   let tail: Promise<unknown> = Promise.resolve();
   const tasks = new Map<string, DurableScheduledTask>();
   const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+  let coldBootMode: 'indexed-active' | 'full-scan' | undefined;
+  let coldBootLoadedRows: number | undefined;
 
   const listAllPersistedTasks = (): DurableScheduledTask[] => {
     if (indexedBackend === undefined) {
@@ -214,6 +216,14 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
 
   const pruneHistoryLocked = async (kv: KvUnit, excludeIds?: ReadonlySet<string>): Promise<number> => {
     if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    if (
+      indexedBackend !== undefined &&
+      retentionMs === undefined &&
+      maxHistoryRecords !== undefined &&
+      indexedBackend.countRecords(unitName, TASKS_TABLE) - tasks.size <= maxHistoryRecords
+    ) {
+      return 0;
+    }
     const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
     const toDelete = new Set<string>();
     const retainedTerminal: DurableScheduledTask[] = [];
@@ -260,12 +270,32 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           hasGlobal: false,
         });
         unit = openedUnit;
-        const snapshot = await openedUnit.loadAll();
-        const rawTable = snapshot.tables[TASKS_TABLE] ?? {};
-        for (const raw of Object.values(rawTable)) {
-          const parsed = parseStoredTask(raw);
-          if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'pending')) {
-            tasks.set(parsed.id, parsed);
+        if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, TASKS_TABLE)) {
+          coldBootMode = 'indexed-active';
+          const rawActive = indexedBackend.listActiveRecords(unitName, TASKS_TABLE);
+          const entries = Object.entries(rawActive);
+          coldBootLoadedRows = entries.length;
+          for (const [key, raw] of entries) {
+            const parsed = parseStoredTask(raw);
+            if (parsed !== undefined && parsed.status === 'pending') {
+              tasks.set(parsed.id, parsed);
+            } else {
+              indexedBackend.setRecordActive(unitName, TASKS_TABLE, key, false);
+            }
+          }
+        } else {
+          coldBootMode = 'full-scan';
+          const snapshot = await openedUnit.loadAll();
+          const rawTable = snapshot.tables[TASKS_TABLE] ?? {};
+          coldBootLoadedRows = Object.keys(rawTable).length;
+          for (const raw of Object.values(rawTable)) {
+            const parsed = parseStoredTask(raw);
+            if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'pending')) {
+              tasks.set(parsed.id, parsed);
+            }
+          }
+          if (indexedBackend !== undefined) {
+            await indexedBackend.markActiveIndexInitialized(unitName, TASKS_TABLE, [...tasks.keys()]);
           }
         }
         await pruneHistoryLocked(openedUnit);
@@ -289,6 +319,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
               wakeAt: nextWakeAt,
               updatedAt: currentNow,
             };
+            indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, true);
             await kv.putRecord(TASKS_TABLE, updated.id, updated);
             tasks.set(updated.id, updated);
             await syncHostAlarm();
@@ -304,6 +335,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           createdAt: currentNow,
           updatedAt: currentNow,
         };
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, created.id, true);
         await kv.putRecord(TASKS_TABLE, created.id, created);
         tasks.set(created.id, created);
         await syncHostAlarm();
@@ -326,6 +358,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           createdAt: currentNow,
           updatedAt: currentNow,
         };
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, created.id, true);
         await kv.putRecord(TASKS_TABLE, created.id, created);
         tasks.set(created.id, created);
         await syncHostAlarm();
@@ -356,6 +389,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           createdAt: currentNow,
           updatedAt: currentNow,
         };
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, created.id, true);
         await kv.putRecord(TASKS_TABLE, created.id, created);
         tasks.set(created.id, created);
         await syncHostAlarm();
@@ -385,6 +419,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
               updatedAt: currentNow,
             };
             await kv.putRecord(TASKS_TABLE, updated.id, updated);
+            indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, false);
             if (indexedBackend !== undefined) {
               tasks.delete(updated.id);
             } else {
@@ -416,6 +451,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           updatedAt: now(),
         };
         await kv.putRecord(TASKS_TABLE, updated.id, updated);
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, false);
         if (indexedBackend !== undefined) {
           tasks.delete(updated.id);
         } else {
@@ -444,6 +480,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
                 updatedAt: currentNow,
               };
               await kv.putRecord(TASKS_TABLE, updated.id, updated);
+              indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, false);
               if (indexedBackend !== undefined) {
                 tasks.delete(updated.id);
               } else {
@@ -528,6 +565,8 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return {
         activeCount: tasks.size,
         storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, TASKS_TABLE) : tasks.size,
+        ...(coldBootMode !== undefined ? { coldBootMode } : {}),
+        ...(coldBootLoadedRows !== undefined ? { coldBootLoadedRows } : {}),
       };
     },
 

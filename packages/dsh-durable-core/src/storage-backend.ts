@@ -54,6 +54,10 @@ export interface IndexedDurableStorageBackend extends StorageBackend {
     options?: { readonly keyPrefix?: string; readonly limit?: number },
   ): Readonly<Record<string, unknown>>;
   countRecords(unitName: string, table: string): number;
+  isActiveIndexInitialized(unitName: string, table: string): boolean;
+  markActiveIndexInitialized(unitName: string, table: string, activeKeys: readonly string[]): Promise<void>;
+  setRecordActive(unitName: string, table: string, key: string, active: boolean): void;
+  listActiveRecords(unitName: string, table: string): Readonly<Record<string, unknown>>;
 }
 
 /** Type guard for {@link IndexedDurableStorageBackend}. */
@@ -61,7 +65,11 @@ export function isIndexedDurableStorageBackend(backend: StorageBackend): backend
   return (
     typeof Reflect.get(backend, 'getRecord') === 'function' &&
     typeof Reflect.get(backend, 'listRecords') === 'function' &&
-    typeof Reflect.get(backend, 'countRecords') === 'function'
+    typeof Reflect.get(backend, 'countRecords') === 'function' &&
+    typeof Reflect.get(backend, 'isActiveIndexInitialized') === 'function' &&
+    typeof Reflect.get(backend, 'markActiveIndexInitialized') === 'function' &&
+    typeof Reflect.get(backend, 'setRecordActive') === 'function' &&
+    typeof Reflect.get(backend, 'listActiveRecords') === 'function'
   );
 }
 
@@ -86,6 +94,8 @@ export class DurableStorageBackend implements StorageBackend {
   constructor(private readonly storage: DurableStorageHandle) {
     storage.sql.exec('CREATE TABLE IF NOT EXISTS dsh_storage_units(name TEXT PRIMARY KEY,version INTEGER NOT NULL,global_value TEXT)');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS dsh_storage_records(unit TEXT NOT NULL,tab TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(unit,tab,key))');
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS dsh_storage_active_keys(unit TEXT NOT NULL,tab TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(unit,tab,key))');
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS dsh_storage_active_meta(unit TEXT NOT NULL,tab TEXT NOT NULL,initialized INTEGER NOT NULL,PRIMARY KEY(unit,tab))');
     for (const row of this.storage.sql.exec<{ n: number }>(
       'SELECT COALESCE(SUM(LENGTH(value)),0) AS n FROM dsh_storage_records',
     ).toArray()) this.dormantBytes += safeByteSum(row.n);
@@ -224,6 +234,12 @@ export class DurableStorageBackend implements StorageBackend {
           const rows = this.storage.sql.exec<{ n: number }>(
             'DELETE FROM dsh_storage_records WHERE unit=? AND tab=? AND key=? RETURNING LENGTH(value) AS n', name, table, key,
           ).toArray();
+          this.storage.sql.exec(
+            'DELETE FROM dsh_storage_active_keys WHERE unit=? AND tab=? AND key=?',
+            name,
+            table,
+            key,
+          );
           changed = rows.length > 0 || changed;
           for (const row of rows) freed += safeByteSum(row.n);
         }
@@ -423,6 +439,13 @@ export class DurableStorageBackend implements StorageBackend {
               .toArray();
     }
 
+    return this.decodeRecordRows(unitName, rows);
+  }
+
+  private decodeRecordRows(
+    unitName: string,
+    rows: ReadonlyArray<{ readonly key: string; readonly value: string }>,
+  ): Readonly<Record<string, unknown>> {
     const out: Record<string, unknown> = {};
     for (const row of rows) {
       if (typeof row.key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(row.key)) continue;
@@ -461,6 +484,94 @@ export class DurableStorageBackend implements StorageBackend {
       .exec<{ n: number }>('SELECT COUNT(*) AS n FROM dsh_storage_records WHERE unit=? AND tab=?', unitName, table)
       .toArray()[0];
     return safeByteSum(row?.n);
+  }
+
+  isActiveIndexInitialized(unitName: string, table: string): boolean {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    const row = this.storage.sql
+      .exec<{ initialized: number }>('SELECT initialized FROM dsh_storage_active_meta WHERE unit=? AND tab=?', unitName, table)
+      .toArray()[0];
+    return row?.initialized === 1;
+  }
+
+  async markActiveIndexInitialized(unitName: string, table: string, activeKeys: readonly string[]): Promise<void> {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    for (const key of activeKeys) {
+      if (typeof key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+        throw new StorageError('malformed-medium', `Invalid or forbidden record key in ${unitName}`);
+      }
+    }
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec('DELETE FROM dsh_storage_active_keys WHERE unit=? AND tab=?', unitName, table);
+      for (const key of new Set(activeKeys)) {
+        this.storage.sql.exec(
+          'INSERT OR IGNORE INTO dsh_storage_active_keys(unit,tab,key) VALUES(?,?,?)',
+          unitName,
+          table,
+          key,
+        );
+      }
+      this.storage.sql.exec(
+        'INSERT INTO dsh_storage_active_meta(unit,tab,initialized) VALUES(?,?,1) ON CONFLICT(unit,tab) DO UPDATE SET initialized=1',
+        unitName,
+        table,
+      );
+    });
+    await this.storage.sync();
+  }
+
+  setRecordActive(unitName: string, table: string, key: string, active: boolean): void {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    if (typeof key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+      throw new StorageError('malformed-medium', `Invalid or forbidden record key in ${unitName}`);
+    }
+    if (active) {
+      this.storage.sql.exec(
+        'INSERT OR IGNORE INTO dsh_storage_active_keys(unit,tab,key) VALUES(?,?,?)',
+        unitName,
+        table,
+        key,
+      );
+    } else {
+      this.storage.sql.exec(
+        'DELETE FROM dsh_storage_active_keys WHERE unit=? AND tab=? AND key=?',
+        unitName,
+        table,
+        key,
+      );
+    }
+  }
+
+  listActiveRecords(unitName: string, table: string): Readonly<Record<string, unknown>> {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    const rows = this.storage.sql
+      .exec<{ key: string; value: string }>(
+        'SELECT r.key, r.value FROM dsh_storage_active_keys a JOIN dsh_storage_records r ON r.unit = a.unit AND r.tab = a.tab AND r.key = a.key WHERE a.unit=? AND a.tab=? ORDER BY r.key ASC',
+        unitName,
+        table,
+      )
+      .toArray();
+    return this.decodeRecordRows(unitName, rows);
   }
 
   close(): Promise<void> {

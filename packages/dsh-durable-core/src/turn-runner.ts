@@ -875,6 +875,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   };
 
   const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+  let coldBootMode: 'indexed-active' | 'full-scan' | undefined;
+  let coldBootLoadedRows: number | undefined;
 
   const isTerminalTurnStatus = (status: DurableTurnStatus): boolean =>
     status === 'completed' || status === 'failed' || status === 'cancelled';
@@ -889,8 +891,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
   const saveRecord = async (record: StoredTurnRecord): Promise<StoredTurnRecord> => {
     const kv = assertOpen();
+    const terminal = isTerminalTurnStatus(record.status);
+    if (!terminal) {
+      indexedBackend?.setRecordActive(unitName, TURNS_TABLE, record.sessionId, true);
+    }
     await kv.putRecord(TURNS_TABLE, record.sessionId, record);
-    if (indexedBackend !== undefined && isTerminalTurnStatus(record.status)) {
+    if (terminal) {
+      indexedBackend?.setRecordActive(unitName, TURNS_TABLE, record.sessionId, false);
+    }
+    if (indexedBackend !== undefined && terminal) {
       records.delete(record.sessionId);
     } else {
       records.set(record.sessionId, record);
@@ -900,6 +909,14 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
   const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
     if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
+    if (
+      indexedBackend !== undefined &&
+      retentionMs === undefined &&
+      maxHistoryRecords !== undefined &&
+      indexedBackend.countRecords(unitName, TURNS_TABLE) - records.size <= maxHistoryRecords
+    ) {
+      return 0;
+    }
     const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
     const toDelete = new Set<SessionId>();
     const retainedTerminal: StoredTurnRecord[] = [];
@@ -2021,15 +2038,37 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           hasGlobal: false,
         });
         unit = openedUnit;
-        const snapshot = await openedUnit.loadAll();
-        const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
-        for (const raw of Object.values(rawTable)) {
-          const parsed = parseStoredTurnRecord(raw);
-          if (parsed !== undefined && (indexedBackend === undefined || !isTerminalTurnStatus(parsed.status))) {
-            records.set(parsed.sessionId, parsed);
+        let rawQueue: Readonly<Record<string, unknown>>;
+        if (indexedBackend !== undefined && indexedBackend.isActiveIndexInitialized(unitName, TURNS_TABLE)) {
+          coldBootMode = 'indexed-active';
+          const rawActive = indexedBackend.listActiveRecords(unitName, TURNS_TABLE);
+          const entries = Object.entries(rawActive);
+          coldBootLoadedRows = entries.length;
+          for (const [key, raw] of entries) {
+            const parsed = parseStoredTurnRecord(raw);
+            if (parsed !== undefined && !isTerminalTurnStatus(parsed.status)) {
+              records.set(parsed.sessionId, parsed);
+            } else {
+              indexedBackend.setRecordActive(unitName, TURNS_TABLE, key, false);
+            }
           }
+          rawQueue = indexedBackend.listRecords(unitName, QUEUE_TABLE);
+        } else {
+          coldBootMode = 'full-scan';
+          const snapshot = await openedUnit.loadAll();
+          const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
+          coldBootLoadedRows = Object.keys(rawTable).length;
+          for (const raw of Object.values(rawTable)) {
+            const parsed = parseStoredTurnRecord(raw);
+            if (parsed !== undefined && (indexedBackend === undefined || !isTerminalTurnStatus(parsed.status))) {
+              records.set(parsed.sessionId, parsed);
+            }
+          }
+          if (indexedBackend !== undefined) {
+            await indexedBackend.markActiveIndexInitialized(unitName, TURNS_TABLE, [...records.keys()]);
+          }
+          rawQueue = snapshot.tables[QUEUE_TABLE] ?? {};
         }
-        const rawQueue = snapshot.tables[QUEUE_TABLE] ?? {};
         for (const raw of Object.values(rawQueue)) {
           const parsed = parseQueuedInput(raw);
           if (parsed !== undefined) {
@@ -2237,6 +2276,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       return {
         activeCount: records.size,
         storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, TURNS_TABLE) : records.size,
+        ...(coldBootMode !== undefined ? { coldBootMode } : {}),
+        ...(coldBootLoadedRows !== undefined ? { coldBootLoadedRows } : {}),
       };
     },
 

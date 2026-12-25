@@ -47,6 +47,8 @@ export type DurableToolSideEffect = 'read' | 'write' | 'destructive' | 'billing'
 export interface DurableWorkingSetStats {
   readonly activeCount: number;
   readonly storedCount: number;
+  readonly coldBootMode?: 'indexed-active' | 'full-scan';
+  readonly coldBootLoadedRows?: number;
 }
 
 /**
