@@ -9,12 +9,13 @@
 - `alarm`: forwards `storage.setAlarm` and `storage.deleteAlarm`.
 - `clock`: `DurableScheduleClock` bound to `alarm` + `keepAlive` (`state.waitUntil`).
 
-Pair with `DshDurableObjectHarness`:
+Pair with `DshDurableObjectHarness` (or `createDshDurableObjectRuntime` for full wiring):
 
 1. Call `harness.blockConcurrencyWhile(() => ...)` during DO construction to initialize `DurableStorageBackend` and `DurableSessionPersistence`.
 2. Forward DO `alarm()` to `harness.onAlarm()`.
-3. Call `harness.confirmWakeup()` before yielding to hibernation when timers/pending work exist.
-4. Call `harness.flush()` on graceful shutdown.
+3. Call `runtime.hibernate({ keepWakeup })` (or `harness.confirmWakeup()` + `harness.flush()`) before yielding to hibernation when timers/pending work exist.
+4. Call `harness.flush()` on graceful shutdown (`createDshDurableObjectRuntime` wires `onFlush` to `sessionPersistence.flush()`).
+5. When `state.acceptWebSocket` and `state.getWebSockets` are present on `state`, `createDshDurableObjectRuntime` exposes `runtime.websocketBridge` (`createHibernatableSessionBridge`) wired to `runtime.durableHarness` and `runtime.durableHarness.events` (`SessionEventStream`).
 
 ## Node SQLite (`@aiapp-dsh/dsh-durable-node`)
 

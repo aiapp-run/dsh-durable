@@ -21,6 +21,7 @@ export interface HibernatableSessionBridgeOptions {
   readonly state: Pick<DurableObjectState, 'acceptWebSocket' | 'getWebSockets'>;
   readonly sessionPersistence: SessionPersistence;
   readonly durableHarness?: Pick<DurableHarness, 'subscribe'>;
+  readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll'>;
   readonly maxFrameBytes?: number;
 }
 
@@ -105,6 +106,8 @@ export function createHibernatableSessionBridge(
     throw new RangeError(`maxFrameBytes must be a positive safe integer, got ${String(maxFrameBytes)}`);
   }
 
+  const inFlightBuffers = new Map<WebSocket, SessionEvent[]>();
+
   const readPersistedEvents = async (sessionId: SessionId, afterSeq: number): Promise<readonly SessionEvent[]> => {
     const handle = await options.sessionPersistence.open(sessionId, 'read');
     try {
@@ -123,20 +126,41 @@ export function createHibernatableSessionBridge(
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
       throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
     }
-    const events = await readPersistedEvents(sessionId, afterSeq);
-    let lastSentSeq = afterSeq - 1;
-    for (const event of events) {
-      if (!trySendJson(ws, { type: 'session/event', sessionId, event })) {
-        break;
+    const ownsBuffer = !inFlightBuffers.has(ws);
+    if (ownsBuffer) {
+      inFlightBuffers.set(ws, []);
+    }
+    try {
+      const events = await readPersistedEvents(sessionId, afterSeq);
+      let lastSentSeq = afterSeq - 1;
+      for (const event of events) {
+        if (event.seq < afterSeq) continue;
+        if (!trySendJson(ws, { type: 'session/event', sessionId, event })) {
+          break;
+        }
+        if (event.seq > lastSentSeq) {
+          lastSentSeq = event.seq;
+        }
       }
-      if (event.seq > lastSentSeq) {
-        lastSentSeq = event.seq;
+      const buffered = inFlightBuffers.get(ws);
+      if (buffered !== undefined) {
+        for (const event of buffered) {
+          if (event.seq <= lastSentSeq) continue;
+          if (!trySendJson(ws, { type: 'session/event', sessionId, event })) {
+            break;
+          }
+          lastSentSeq = event.seq;
+        }
+      }
+      ws.serializeAttachment({ v: 1, sessionId, lastSentSeq } satisfies HibernatableSessionAttachment);
+      const nextSeq = lastSentSeq + 1;
+      trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
+      return { nextSeq };
+    } finally {
+      if (ownsBuffer) {
+        inFlightBuffers.delete(ws);
       }
     }
-    ws.serializeAttachment({ v: 1, sessionId, lastSentSeq } satisfies HibernatableSessionAttachment);
-    const nextSeq = lastSentSeq + 1;
-    trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
-    return { nextSeq };
   };
 
   const broadcastSessionEvents = (sessionId: SessionId, events: readonly SessionEvent[]): number => {
@@ -144,6 +168,15 @@ export function createHibernatableSessionBridge(
     const sockets = options.state.getWebSockets(sessionTag(sessionId));
     let deliveredSockets = 0;
     for (const ws of sockets) {
+      const pendingBuffer = inFlightBuffers.get(ws);
+      if (pendingBuffer !== undefined) {
+        for (const event of events) {
+          pendingBuffer.push(event);
+        }
+        deliveredSockets += 1;
+        continue;
+      }
+
       const rawAttachment: unknown = ws.deserializeAttachment();
       const attachment = parseAttachment(rawAttachment);
       if (attachment === undefined || attachment.sessionId !== sessionId) continue;
@@ -197,13 +230,24 @@ export function createHibernatableSessionBridge(
       })
     : undefined;
 
+  const unsubscribeStream = options.sessionStream
+    ? options.sessionStream.subscribeAll((sessionId, events) => {
+        broadcastSessionEvents(sessionId, events);
+      })
+    : undefined;
+
   return {
     async attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq = 0): Promise<{ readonly nextSeq: number }> {
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
       }
-      options.state.acceptWebSocket(ws, [sessionTag(sessionId)]);
-      return replayToSocket(ws, sessionId, afterSeq);
+      inFlightBuffers.set(ws, []);
+      try {
+        options.state.acceptWebSocket(ws, [sessionTag(sessionId)]);
+        return await replayToSocket(ws, sessionId, afterSeq);
+      } finally {
+        inFlightBuffers.delete(ws);
+      }
     },
 
     broadcastSessionEvents,
@@ -290,7 +334,15 @@ export function createHibernatableSessionBridge(
           });
           return;
         }
-        await replayToSocket(ws, attachment.sessionId, afterSeq);
+        try {
+          await replayToSocket(ws, attachment.sessionId, afterSeq);
+        } catch (error) {
+          trySendJson(ws, {
+            type: 'error',
+            code: 'RESUME_FAILED',
+            message: error instanceof Error ? error.message : 'Failed to resume session',
+          });
+        }
         return;
       }
 
@@ -303,6 +355,7 @@ export function createHibernatableSessionBridge(
 
     dispose(): void {
       unsubscribeHarness?.();
+      unsubscribeStream?.();
     },
   };
 }

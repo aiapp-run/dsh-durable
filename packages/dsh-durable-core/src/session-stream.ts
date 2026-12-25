@@ -3,14 +3,18 @@ import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session
 
 export interface SessionEventSubscriberOptions {
   readonly afterSeq?: number;
+  readonly signal?: AbortSignal;
   readonly onEvent: (event: SessionEvent) => void;
   readonly onCatchUpComplete?: (nextSeq: number) => void;
 }
+
+export type GlobalSessionEventListener = (sessionId: SessionId, events: readonly SessionEvent[]) => void;
 
 export interface SessionEventStream {
   publish(sessionId: SessionId, events: readonly SessionEvent[]): void;
   appendAndPublish(handle: SessionHandle, events: readonly SessionEvent[]): Promise<void>;
   subscribeWithCatchUp(sessionId: SessionId, options: SessionEventSubscriberOptions): Promise<() => void>;
+  subscribeAll(listener: GlobalSessionEventListener): () => void;
 }
 
 interface SubscriberEntry {
@@ -37,6 +41,7 @@ function deliverSafely(entry: SubscriberEntry, event: SessionEvent): void {
  */
 export function createSessionEventStream(sessionPersistence: SessionPersistence): SessionEventStream {
   const subscribersBySession = new Map<SessionId, Set<SubscriberEntry>>();
+  const globalListeners = new Set<GlobalSessionEventListener>();
 
   const removeEntry = (sessionId: SessionId, entry: SubscriberEntry): void => {
     entry.unsubscribed = true;
@@ -52,17 +57,25 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
   const publish = (sessionId: SessionId, events: readonly SessionEvent[]): void => {
     if (events.length === 0) return;
     const set = subscribersBySession.get(sessionId);
-    if (!set || set.size === 0) return;
-    for (const entry of [...set]) {
-      if (entry.unsubscribed) continue;
-      if (entry.buffering) {
-        for (const event of events) {
-          entry.buffer.push(event);
+    if (set && set.size > 0) {
+      for (const entry of [...set]) {
+        if (entry.unsubscribed) continue;
+        if (entry.buffering) {
+          for (const event of events) {
+            entry.buffer.push(event);
+          }
+          continue;
         }
-        continue;
+        for (const event of events) {
+          deliverSafely(entry, event);
+        }
       }
-      for (const event of events) {
-        deliverSafely(entry, event);
+    }
+    for (const listener of [...globalListeners]) {
+      try {
+        listener(sessionId, events);
+      } catch {
+        // Isolate global listener faults from peer subscribers and writers.
       }
     }
   };
@@ -75,6 +88,13 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       publish(handle.id, events);
     },
 
+    subscribeAll(listener: GlobalSessionEventListener): () => void {
+      globalListeners.add(listener);
+      return () => {
+        globalListeners.delete(listener);
+      };
+    },
+
     async subscribeWithCatchUp(
       sessionId: SessionId,
       options: SessionEventSubscriberOptions,
@@ -82,6 +102,10 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       const afterSeq = options.afterSeq ?? 0;
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
+      }
+      const signal = options.signal;
+      if (signal?.aborted) {
+        return () => {};
       }
 
       const entry: SubscriberEntry = {
@@ -98,38 +122,56 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       }
       set.add(entry);
 
+      const onAbort = (): void => {
+        removeEntry(sessionId, entry);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       let persistedEvents: readonly SessionEvent[];
       try {
-        const handle = await sessionPersistence.open(sessionId, 'read');
+        const handle = await sessionPersistence.open(
+          sessionId,
+          'read',
+          signal !== undefined ? { signal } : undefined,
+        );
         try {
-          const readResult = await handle.read(afterSeq);
+          const readResult = await handle.read(
+            afterSeq,
+            undefined,
+            signal !== undefined ? { signal } : undefined,
+          );
           persistedEvents = readResult.events;
         } finally {
           await handle.close();
         }
       } catch (error) {
         removeEntry(sessionId, entry);
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) {
+          return () => {};
+        }
         throw error;
       }
 
-      if (entry.unsubscribed) {
+      if (entry.unsubscribed || signal?.aborted) {
         removeEntry(sessionId, entry);
+        signal?.removeEventListener('abort', onAbort);
         return () => {};
       }
 
       for (const event of persistedEvents) {
-        if (entry.unsubscribed) break;
+        if (entry.unsubscribed || signal?.aborted) break;
         deliverSafely(entry, event);
       }
 
       for (const event of entry.buffer) {
-        if (entry.unsubscribed) break;
+        if (entry.unsubscribed || signal?.aborted) break;
         deliverSafely(entry, event);
       }
       entry.buffer.length = 0;
       entry.buffering = false;
 
-      if (!entry.unsubscribed && options.onCatchUpComplete) {
+      if (!entry.unsubscribed && !signal?.aborted && options.onCatchUpComplete) {
         try {
           options.onCatchUpComplete(entry.nextExpectedSeq);
         } catch {
@@ -138,6 +180,7 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       }
 
       return () => {
+        signal?.removeEventListener('abort', onAbort);
         removeEntry(sessionId, entry);
       };
     },

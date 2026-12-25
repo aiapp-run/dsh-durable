@@ -14,6 +14,7 @@ import {
   type DurableToolApprovalLedger,
 } from '@aiapp-dsh/dsh-durable-core';
 import { adaptCloudflareDurableStorage } from './adapters.ts';
+import { createHibernatableSessionBridge, type HibernatableSessionBridge } from './websocket-bridge.ts';
 
 export interface DshDurableObjectHarnessOptions {
   readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'>;
@@ -57,7 +58,8 @@ export class DshDurableObjectHarness {
 }
 
 export interface DshDurableObjectRuntimeOptions {
-  readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'>;
+  readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'> &
+    Partial<Pick<DurableObjectState, 'acceptWebSocket' | 'getWebSockets'>>;
   readonly storage: DurableObjectStorage;
   readonly backendName?: string;
   readonly policyConfig?: Partial<DurablePolicyConfig>;
@@ -73,6 +75,7 @@ export interface DshDurableObjectRuntime {
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
   readonly durableHarness: DurableHarness;
+  readonly websocketBridge?: HibernatableSessionBridge;
   readonly clock: DurableScheduleClock;
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
@@ -119,6 +122,28 @@ export async function createDshDurableObjectRuntime(
     );
     await approvals.open();
 
+    const durableHarness = createDurableHarness({
+      sessionPersistence,
+      policy: ctx.durablePolicy,
+      approvals,
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+
+    const acceptWebSocket = options.state.acceptWebSocket;
+    const getWebSockets = options.state.getWebSockets;
+    const websocketBridge =
+      typeof acceptWebSocket === 'function' && typeof getWebSockets === 'function'
+        ? createHibernatableSessionBridge({
+            state: {
+              acceptWebSocket: (ws, tags) => acceptWebSocket.call(options.state, ws, tags),
+              getWebSockets: tag => getWebSockets.call(options.state, tag),
+            },
+            sessionPersistence,
+            durableHarness,
+            sessionStream: durableHarness.events,
+          })
+        : undefined;
+
     let hibernated = false;
     const hibernate = async (hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> => {
       if (hibernated) return;
@@ -134,6 +159,7 @@ export async function createDshDurableObjectRuntime(
       if (hibernateOptions?.keepWakeup === true) {
         await step(() => harness.confirmWakeup());
       }
+      await step(() => websocketBridge?.dispose());
       await step(() => harness.flush());
       await step(() => approvals.close());
       await step(() => ctx.fiber.dispose());
@@ -141,13 +167,6 @@ export async function createDshDurableObjectRuntime(
       await step(() => backend.close());
       if (firstError !== undefined) throw firstError;
     };
-
-    const durableHarness = createDurableHarness({
-      sessionPersistence,
-      policy: ctx.durablePolicy,
-      approvals,
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    });
 
     return {
       ctx,
@@ -158,6 +177,7 @@ export async function createDshDurableObjectRuntime(
       policy: ctx.durablePolicy,
       approvals,
       durableHarness,
+      ...(websocketBridge !== undefined ? { websocketBridge } : {}),
       clock: adapted.clock,
       hibernate,
     };

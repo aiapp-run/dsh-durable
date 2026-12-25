@@ -9,6 +9,7 @@ import {
   type DurableSqlValue,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
+import { createDshDurableObjectRuntime } from '../src/do-harness.ts';
 import { createHibernatableSessionBridge } from '../src/websocket-bridge.ts';
 
 type SessionId = Parameters<SessionEventStream['publish']>[0];
@@ -161,8 +162,135 @@ test('createHibernatableSessionBridge preserves cursor across hibernation, dedup
   await bridge2.handleWebSocketMessage(sock.ws, '{not-json');
   assert.equal(Reflect.get(sock.sent[0] as object, 'code'), 'INVALID_FRAME');
 
+  // Missing session during session/resume returns RESUME_FAILED instead of throwing.
+  sock.ws.serializeAttachment({ v: 1, sessionId: 'missing-session' as SessionId, lastSentSeq: -1 });
+  sock.sent.length = 0;
+  await bridge2.handleWebSocketMessage(sock.ws, JSON.stringify({ type: 'session/resume', afterSeq: 0 }));
+  assert.equal(Reflect.get(sock.sent[0] as object, 'code'), 'RESUME_FAILED');
+
   bridge2.dispose();
   await writeHandle.close();
   await ctx.fiber.dispose();
   sql.close();
+});
+
+test('createHibernatableSessionBridge buffers concurrent broadcasts during attachSocket and wires into createDshDurableObjectRuntime', async () => {
+  const sql = createTestSql();
+  const ctx = new Context();
+  const persistence = new DurableSessionPersistence(ctx, sql);
+  const sid = 'ws-race-1' as SessionId;
+  const writeHandle = await persistence.create({
+    version: 4,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  const ev0 = { type: 'turn/start', seq: 0 as never, time: 1001, data: { turn: 1 } } as SessionEvent;
+  const ev1 = { type: 'step/start', seq: 1 as never, time: 1002, data: { turn: 1, step: 1 } } as SessionEvent;
+  await writeHandle.append([ev0]);
+
+  let releaseRead!: () => void;
+  const readPaused = new Promise<void>(resolve => {
+    releaseRead = resolve;
+  });
+  let readStartedResolve!: () => void;
+  const readStarted = new Promise<void>(resolve => {
+    readStartedResolve = resolve;
+  });
+
+  const wrappedPersistence = {
+    async open(id: SessionId, access: 'read' | 'write') {
+      const handle = await persistence.open(id, access);
+      if (access !== 'read') return handle;
+      return {
+        ...handle,
+        header: handle.header,
+        id: handle.id,
+        access: handle.access,
+        inheritedEventCount: handle.inheritedEventCount,
+        async read(offset?: number, length?: number) {
+          readStartedResolve();
+          await readPaused;
+          return handle.read(offset, length);
+        },
+        close: () => handle.close(),
+      };
+    },
+  } as unknown as DurableSessionPersistence;
+
+  const hub = createFakeDoSocketHub();
+  const sock = hub.addSocket();
+  const bridge = createHibernatableSessionBridge({
+    state: hub.state,
+    sessionPersistence: wrappedPersistence,
+  });
+
+  const attachPromise = bridge.attachSocket(sock.ws, sid, 0);
+  await readStarted;
+  // Broadcast ev1 while attachSocket read() is still in flight.
+  await writeHandle.append([ev1]);
+  bridge.broadcastSessionEvents(sid, [ev1]);
+  releaseRead();
+
+  const attached = await attachPromise;
+  assert.equal(attached.nextSeq, 2);
+  assert.deepEqual(
+    sock.sent.map(frame => Reflect.get(frame as object, 'type')),
+    ['session/event', 'session/event', 'session/caught_up'],
+  );
+  assert.equal((sock.sent[0] as { event: SessionEvent }).event.seq, 0);
+  assert.equal((sock.sent[1] as { event: SessionEvent }).event.seq, 1);
+
+  bridge.dispose();
+  await writeHandle.close();
+  await ctx.fiber.dispose();
+  sql.close();
+
+  // Verify createDshDurableObjectRuntime auto-wires websocketBridge + sessionStream.
+  const doSql = createTestSql();
+  const doHub = createFakeDoSocketHub();
+  const doSock = doHub.addSocket();
+  const kvMap = new Map<string, unknown>();
+  const storage = {
+    sql: doSql.sql,
+    transactionSync: doSql.transactionSync,
+    sync: doSql.sync,
+    get: async (k: string) => kvMap.get(k),
+    put: async (k: string, v: unknown) => {
+      kvMap.set(k, v);
+    },
+    delete: async (k: string) => kvMap.delete(k),
+    list: async () => new Map<string, unknown>(),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  } as never;
+
+  const rt = await createDshDurableObjectRuntime({
+    state: {
+      blockConcurrencyWhile: fn => fn(),
+      waitUntil: () => {},
+      acceptWebSocket: doHub.state.acceptWebSocket,
+      getWebSockets: doHub.state.getWebSockets,
+    },
+    storage,
+  });
+  assert.ok(rt.websocketBridge);
+
+  const rtSid = 'do-ws-1' as SessionId;
+  const rtHandle = await rt.sessionPersistence.create({
+    version: 4,
+    id: rtSid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await rt.websocketBridge.attachSocket(doSock.ws, rtSid, 0);
+  doSock.sent.length = 0;
+
+  await rt.durableHarness.events.appendAndPublish(rtHandle, [ev0]);
+  assert.equal(doSock.sent.length, 1);
+  assert.equal((doSock.sent[0] as { event: SessionEvent }).event.seq, 0);
+
+  await rtHandle.close();
+  await rt.hibernate();
+  doSql.close();
 });
