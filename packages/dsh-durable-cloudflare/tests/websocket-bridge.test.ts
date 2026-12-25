@@ -606,3 +606,79 @@ test('createHibernatableSessionBridge replays missed entity changes via afterEnt
   await rt.hibernate();
   sql.close();
 });
+
+test('createHibernatableSessionBridge preserves lastSentEntitySeq across session event broadcasts and drains live entity updates without afterEntitySeq', async () => {
+  const sql = createTestSql();
+  const hub = createFakeDoSocketHub();
+  const s1 = hub.addSocket();
+  const s2 = hub.addSocket();
+  const rt = await createDshDurableObjectRuntime({
+    state: {
+      blockConcurrencyWhile: fn => fn(),
+      waitUntil: () => {},
+      acceptWebSocket: hub.state.acceptWebSocket,
+      getWebSockets: hub.state.getWebSockets,
+    },
+    storage: {
+      sql: sql.sql,
+      transactionSync: sql.transactionSync,
+      sync: sql.sync,
+      get: async () => undefined,
+      put: async () => {},
+      delete: async () => false,
+      list: async () => new Map<string, unknown>(),
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+    } as never,
+  });
+
+  const sid = 'ws-entity-preserve-1' as SessionId;
+  const h = await rt.sessionPersistence.create({ version: 4, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  // 1. Attach s1 with afterEntitySeq=0, emit an entity update -> lastSentEntitySeq becomes 0.
+  await rt.websocketBridge!.attachSocket(s1.ws, sid, 0, 0);
+  await rt.entityStore.putRaw({
+    scope: 'session',
+    sessionId: sid,
+    entityType: 'plugin:app/todo',
+    entityId: 't1',
+    value: { title: 'first' },
+  });
+  const attBeforeEvent = s1.ws.deserializeAttachment() as { lastSentEntitySeq?: number };
+  assert.equal(attBeforeEvent.lastSentEntitySeq, 0);
+
+  // 2. Broadcast a session event -> must preserve lastSentEntitySeq on attachment.
+  rt.durableHarness.events.publish(sid, [
+    { type: 'user/message', seq: 0, time: 1001, data: { content: 'hi' } } as never,
+  ]);
+  const attAfterEvent = s1.ws.deserializeAttachment() as { lastSentEntitySeq?: number; lastSentSeq: number };
+  assert.equal(attAfterEvent.lastSentSeq, 0);
+  assert.equal(attAfterEvent.lastSentEntitySeq, 0);
+
+  // 3. Attach s2 WITHOUT afterEntitySeq while a live entity/update is emitted during attachSocket.
+  // Wrap sessionPersistence.open to emit a live entity update while s2 is in-flight.
+  const origOpen = rt.sessionPersistence.open.bind(rt.sessionPersistence);
+  let emittedDuringAttach = false;
+  rt.sessionPersistence.open = async (openSid, mode) => {
+    const handle = await origOpen(openSid, mode);
+    if (!emittedDuringAttach && openSid === sid && mode === 'read') {
+      emittedDuringAttach = true;
+      await rt.entityStore.putRaw({
+        scope: 'session',
+        sessionId: sid,
+        entityType: 'plugin:app/todo',
+        entityId: 't2-inflight',
+        value: { title: 'in-flight' },
+      });
+    }
+    return handle;
+  };
+  await rt.websocketBridge!.attachSocket(s2.ws, sid, 0);
+  const s2EntityFrames = s2.sent.filter(f => Reflect.get(f as object, 'type') === 'entity/update');
+  assert.equal(s2EntityFrames.length, 1);
+  assert.equal((s2EntityFrames[0] as { entityId: string }).entityId, 't2-inflight');
+
+  await rt.hibernate();
+  sql.close();
+});

@@ -1094,7 +1094,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     },
     async purgeSession(sessionId) {
       const scopeKey = `session:${sessionId}`;
-      const deletedCount = storage.transactionSync(() => {
+      const { deletedCount, deletedChangelogCount } = storage.transactionSync(() => {
         const row = storage.sql
           .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM dsh_durable_entities WHERE scope_key = ?', scopeKey)
           .toArray()[0];
@@ -1102,10 +1102,19 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         if (cnt > 0) {
           storage.sql.exec('DELETE FROM dsh_durable_entities WHERE scope_key = ?', scopeKey);
         }
-        storage.sql.exec('DELETE FROM dsh_durable_entity_changelog WHERE scope_key = ?', scopeKey);
-        return cnt;
+        const changelogRow = storage.sql
+          .exec<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM dsh_durable_entity_changelog WHERE scope_key = ?',
+            scopeKey,
+          )
+          .toArray()[0];
+        const changelogCnt = changelogRow?.cnt ?? 0;
+        if (changelogCnt > 0) {
+          storage.sql.exec('DELETE FROM dsh_durable_entity_changelog WHERE scope_key = ?', scopeKey);
+        }
+        return { deletedCount: cnt, deletedChangelogCount: changelogCnt };
       });
-      if (deletedCount > 0) {
+      if (deletedCount > 0 || deletedChangelogCount > 0) {
         await storage.sync();
       }
       return deletedCount;

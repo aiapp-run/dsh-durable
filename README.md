@@ -7,8 +7,9 @@ Runtime-agnostic durable execution kernel, session event persistence, idempotenc
 Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi), `dsh-durable` bridges official `@deepseek-ai/dsh` (which already provides Cordis, `dsh-session-checkpoint-policy`, `dsh-session-auto-resume`, and `ToolCallRecovery`) with production-grade durable runtimes such as Cloudflare Durable Objects, browser OPFS/Web Locks, and Node SQLite:
 
 - **Runtime-agnostic core (`@aiapp-dsh/dsh-durable-core`)**: Zero `cloudflare:*`, zero `node:*`, zero DOM globals.
-- **SQLite-backed `SessionPersistence`**: Implements `@deepseek-ai/dsh-session-persistence` (`SessionHandle`, single-writer lease, contiguous `seq` verification, `parentSource` seeded forks, `flush()` durability barrier) over any `DurableSqlHandle`.
-- **Hibernation-safe primitives**: `DurableStorageBackend` (KV + quota + corrupt-row quarantine), `DurableScheduleClock`, `DurableCredentials`, `BotPersistStore`, and `createDurableToolApprovalLedger` (persisted single-use approval grants).
+- **SQLite-backed `SessionPersistence`**: Implements `@deepseek-ai/dsh-session-persistence` (`SessionHandle`, single-writer lease, contiguous `seq` verification, `parentSource` seeded forks, `flush()` durability barrier) over any `DurableSqlHandle`, alongside `O(active)` working-set eviction over `IndexedDurableStorageBackend` (`getWorkingSetStats()`).
+- **Hibernation-safe primitives**: `DurableStorageBackend` (KV + quota + corrupt-row quarantine + indexed SQLite lookups), `DurableScheduleClock`, `DurableCredentials`, `BotPersistStore`, and `createDurableToolApprovalLedger` (persisted single-use approval grants).
+- **Entity Changelog & Zero-Gap Sync**: `DurableEntityStore` assigns strictly monotonic `entitySeq` values in `dsh_durable_entity_changelog`, supporting `afterEntitySeq` zero-gap catch-up over WebSocket & SSE, bounded GC (`entityConfig`: `maxChangelogEntries`, `changelogRetentionMs`) with `truncated` / `onEntitySyncTruncated`, and REST queries (`listEntityChanges`, `listGlobalEntityChanges`).
 - **Idempotency & replay safety (`dsh-durable-policy`)**: `RequestIdempotencyStore` (`requestId` deduplication), `ToolReplayPolicyRegistry` (`sideEffect: 'read' | 'write' | 'destructive' | 'billing'` → `'auto' | 'verify' | 'never'`), and `ExternalOperationReconcilerRegistry`.
 
 ## Packages

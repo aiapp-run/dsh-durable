@@ -388,6 +388,49 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   assert.equal(truncatedPage.truncated, true);
   assert.equal(truncatedPage.changes.length, 2);
 
+  // 9. purgeSession syncs storage even when all entities were previously deleted and only changelog rows remain
+  const syncSql = createTestSqliteHandle();
+  let syncCalls = 0;
+  const wrappedSql = {
+    sql: syncSql.sql,
+    transactionSync: syncSql.transactionSync.bind(syncSql),
+    async sync() {
+      syncCalls += 1;
+      await syncSql.sync();
+    },
+  };
+  const syncCtx = new Context();
+  const syncPersistence = new DurableSessionPersistence(syncCtx, wrappedSql);
+  const syncStore = createDurableEntityStore({ storage: wrappedSql });
+  const purgeSid = SessionId('purge-changelog-only');
+  const ph = await syncPersistence.create({
+    version: SESSION_FORMAT_VERSION,
+    id: purgeSid,
+    createdAt: 500,
+    isSeeded: false,
+  });
+  await ph.close();
+  await syncStore.putRaw({
+    scope: 'session',
+    sessionId: purgeSid,
+    entityType: 'plugin:app/todo',
+    entityId: 'gone',
+    value: { done: false },
+  });
+  await syncStore.deleteRaw({
+    scope: 'session',
+    sessionId: purgeSid,
+    entityType: 'plugin:app/todo',
+    entityId: 'gone',
+  });
+  const syncsBeforePurge = syncCalls;
+  const deletedEntities = await syncStore.purgeSession(purgeSid);
+  assert.equal(deletedEntities, 0);
+  assert.equal(syncCalls, syncsBeforePurge + 1);
+  assert.equal(syncStore.listChanges({ scope: 'session', sessionId: purgeSid, afterEntitySeq: 0 }).changes.length, 0);
+  await syncCtx.fiber.dispose();
+  syncSql.close();
+
   await rollbackRunner.close();
   await approvals.close();
   await policy.close();

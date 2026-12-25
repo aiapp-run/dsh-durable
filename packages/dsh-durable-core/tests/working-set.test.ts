@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session';
+import { StorageError } from '@deepseek-ai/dsh-storage';
 import { openDurablePolicyRuntime } from '../src/durable-policy-plugin.ts';
 import { createDurableHarness } from '../src/harness.ts';
 import { createDurableTaskScheduler } from '../src/scheduler.ts';
@@ -39,6 +40,18 @@ test('IndexedDurableStorageBackend supports getRecord, listRecords prefix/limit,
 
   await unit.close();
   await backend.close();
+  assert.throws(
+    () => backend.getRecord('idx_unit', 'items', 'a:1'),
+    (err: unknown) => err instanceof StorageError && err.code === 'closed',
+  );
+  assert.throws(
+    () => backend.listRecords('idx_unit', 'items'),
+    (err: unknown) => err instanceof StorageError && err.code === 'closed',
+  );
+  assert.throws(
+    () => backend.countRecords('idx_unit', 'items'),
+    (err: unknown) => err instanceof StorageError && err.code === 'closed',
+  );
   sql.close();
 });
 

@@ -21,6 +21,17 @@ function storedValueLength(value: unknown): number {
   return 0;
 }
 
+function budgetViolationMessage(
+  unitName: string,
+  face: 'forbidden-key' | 'depth' | 'nodes' | 'bytes',
+  limit: number,
+): string {
+  if (face === 'forbidden-key') return `Forbidden prototype key in storage value: ${unitName}`;
+  if (face === 'depth') return `Storage value exceeds the ${String(limit)} level depth budget: ${unitName}`;
+  if (face === 'nodes') return `Storage value exceeds the ${String(limit)} node budget: ${unitName}`;
+  return `Storage value exceeds the ${String(limit)} byte budget: ${unitName}`;
+}
+
 /** One stored row whose bytes are not parseable JSON (medium rot), quarantined
  * out of the unit snapshot instead of failing the whole load. */
 export type QuarantinedStorageRow =
@@ -119,16 +130,10 @@ export class DurableStorageBackend implements StorageBackend {
       check();
       if (!tables.includes(table)) throw new StorageError('malformed-medium', `Undeclared table: ${table}`);
     };
-    const budgetViolationMessage = (face: 'forbidden-key' | 'depth' | 'nodes' | 'bytes', limit: number): string => {
-      if (face === 'forbidden-key') return `Forbidden prototype key in storage value: ${name}`;
-      if (face === 'depth') return `Storage value exceeds the ${String(limit)} level depth budget: ${name}`;
-      if (face === 'nodes') return `Storage value exceeds the ${String(limit)} node budget: ${name}`;
-      return `Storage value exceeds the ${String(limit)} byte budget: ${name}`;
-    };
     const assertValueBudget = (value: unknown): void => {
       const violation = scanPayloadBudget(value, STORAGE_PAYLOAD_BUDGET);
       if (violation !== undefined) {
-        throw new StorageError('malformed-medium', budgetViolationMessage(violation.face, violation.limit));
+        throw new StorageError('malformed-medium', budgetViolationMessage(name, violation.face, violation.limit));
       }
     };
     const assertEncodedBudget = (encoded: string): void => {
@@ -152,7 +157,7 @@ export class DurableStorageBackend implements StorageBackend {
         if (err instanceof SafeJsonError) {
           if (err.code === 'invalid_json') return undefined;
           if (err.violation !== undefined) {
-            throw new StorageError('malformed-medium', budgetViolationMessage(err.violation.face, err.violation.limit), { cause: err });
+            throw new StorageError('malformed-medium', budgetViolationMessage(name, err.violation.face, err.violation.limit), { cause: err });
           }
         }
         throw err;
@@ -309,6 +314,9 @@ export class DurableStorageBackend implements StorageBackend {
   }
 
   getRecord(unitName: string, table: string, key: string): unknown {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
     if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
       throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
     }
@@ -323,8 +331,11 @@ export class DurableStorageBackend implements StorageBackend {
       const parsed = parseSafeJson(row.value, STORAGE_PAYLOAD_BUDGET);
       return parsed;
     } catch (err) {
-      if (err instanceof SafeJsonError && err.code === 'invalid_json') {
-        return undefined;
+      if (err instanceof SafeJsonError) {
+        if (err.code === 'invalid_json') return undefined;
+        if (err.violation !== undefined) {
+          throw new StorageError('malformed-medium', budgetViolationMessage(unitName, err.violation.face, err.violation.limit), { cause: err });
+        }
       }
       throw err;
     }
@@ -335,6 +346,9 @@ export class DurableStorageBackend implements StorageBackend {
     table: string,
     options?: { readonly keyPrefix?: string; readonly limit?: number },
   ): Readonly<Record<string, unknown>> {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
     if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
       throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
     }
@@ -422,8 +436,13 @@ export class DurableStorageBackend implements StorageBackend {
           configurable: true,
         });
       } catch (err) {
-        if (err instanceof SafeJsonError && err.code === 'invalid_json') {
-          continue;
+        if (err instanceof SafeJsonError) {
+          if (err.code === 'invalid_json') {
+            continue;
+          }
+          if (err.violation !== undefined) {
+            throw new StorageError('malformed-medium', budgetViolationMessage(unitName, err.violation.face, err.violation.limit), { cause: err });
+          }
         }
         throw err;
       }
@@ -432,6 +451,9 @@ export class DurableStorageBackend implements StorageBackend {
   }
 
   countRecords(unitName: string, table: string): number {
+    if (this.closing) {
+      throw new StorageError('closed', 'DO storage backend is closed');
+    }
     if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
       throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
     }

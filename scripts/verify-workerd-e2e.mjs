@@ -204,6 +204,13 @@ export class TestDurableObject extends DurableObject {
         ) {
           return Response.json({ instanceId: ctx.id.toString() });
         }
+        if (
+          url.pathname.endsWith('/_test/hibernate') &&
+          (auth === 'Bearer ' + TENANT_A_TOKEN || auth === 'Bearer ' + TENANT_B_TOKEN)
+        ) {
+          await this.controller.hibernate();
+          return Response.json({ hibernated: true });
+        }
         if (auth !== 'Bearer ' + TEST_TOKEN) return undefined;
         if (url.pathname === '/_test/get-approval-token') {
           const pending = runtime.approvals.listPending();
@@ -229,9 +236,12 @@ export class TestDurableObject extends DurableObject {
           await this.controller.hibernate();
           return Response.json({ evicted: true });
         }
-        if (url.pathname === '/_test/hibernate') {
+        if (url.pathname.endsWith('/_test/hibernate')) {
           await this.controller.hibernate();
           return Response.json({ hibernated: true });
+        }
+        if (url.pathname.endsWith('/_test/working-set-stats')) {
+          return Response.json(runtime.getWorkingSetStats());
         }
         if (url.pathname.endsWith('/_test/instance-id')) {
           return Response.json({ instanceId: ctx.id.toString() });
@@ -947,7 +957,86 @@ const mainWorker :Workerd.Worker = (
   const globalDel = await tenantShardClientA.deleteGlobalEntity('plugin:app/settings', 'profile', { expectedRev: 1 });
   assert.equal(globalDel.deleted, true);
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities).');
+  // 18. Cold-eviction afterEntitySeq WS catch-up + global/session entity-changes + O(active) working-set eviction.
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/todo', 'todo-catchup-1', {
+    value: { title: 'Before Hibernate 1', done: false },
+  });
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/todo', 'todo-catchup-2', {
+    value: { title: 'Before Hibernate 2', done: true },
+  });
+  const preHibernateChanges = await tenantShardClientA.listEntityChanges('tenant-a:t2', { afterEntitySeq: 0 });
+  assert.equal(preHibernateChanges.changes.length, 2);
+  assert.ok(preHibernateChanges.changes[1].entitySeq > preHibernateChanges.changes[0].entitySeq);
+
+  const tenantHibernateRes = await fetch(`${baseUrl}/tenant-routed/sessions/tenant-a:t2/_test/hibernate`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer tenant-a-token' },
+  });
+  assert.equal(tenantHibernateRes.status, 200);
+
+  const catchUpEntities = [];
+  let caughtUp = false;
+  let entitySyncTruncated = false;
+  const catchUpWs = tenantShardClientA.connectSession('tenant-a:t2', {
+    afterSeq: 0,
+    afterEntitySeq: 0,
+    wsToken: 'tenant-a-token',
+    reconnect: false,
+    onEntityUpdate(u) {
+      catchUpEntities.push(u);
+    },
+    onEntitySyncTruncated() {
+      entitySyncTruncated = true;
+    },
+    onCaughtUp() {
+      caughtUp = true;
+    },
+  });
+  for (let i = 0; i < 40; i += 1) {
+    if (caughtUp && catchUpEntities.length >= 2) break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(caughtUp, true, 'afterEntitySeq WS attach must emit session/caught_up');
+  assert.equal(entitySyncTruncated, false);
+  assert.ok((catchUpWs.nextEntitySeq ?? 0) >= 2);
+  assert.deepEqual(
+    catchUpEntities.map(e => e.entityId),
+    ['todo-catchup-1', 'todo-catchup-2'],
+  );
+  assert.ok(catchUpEntities[1].entitySeq > catchUpEntities[0].entitySeq);
+
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/todo', 'todo-catchup-3', {
+    value: { title: 'Live After Catchup', done: false },
+  });
+  for (let i = 0; i < 30; i += 1) {
+    if (catchUpEntities.length >= 3) break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(catchUpEntities.length, 3);
+  assert.equal(catchUpEntities[2].entityId, 'todo-catchup-3');
+  assert.equal(catchUpWs.nextEntitySeq, catchUpEntities[2].entitySeq + 1);
+  catchUpWs.close();
+
+  const globalChanges = await tenantShardClientA.listGlobalEntityChanges({ afterEntitySeq: 0 });
+  assert.ok(globalChanges.changes.some(c => c.entityId === 'profile' && c.op === 'put'));
+  assert.ok(globalChanges.changes.some(c => c.entityId === 'profile' && c.op === 'delete'));
+
+  assert.equal((await fetch(`${baseUrl}/_test/hibernate`, { headers: authHeaders })).status, 200);
+  const wsStatsRes = await fetch(`${baseUrl}/_test/working-set-stats`, { headers: authHeaders });
+  assert.equal(wsStatsRes.status, 200);
+  const wsStats = await wsStatsRes.json();
+  // Step 14 leaves wd-iso-a and wd-iso-b in awaiting_approval (non-terminal), while all completed/cancelled turns are evicted from RAM.
+  assert.equal(wsStats.turns.activeCount, 2, 'only non-terminal turns (wd-iso-a, wd-iso-b) remain in active working set');
+  assert.ok(wsStats.turns.storedCount >= 8, 'all completed and active turns remain persisted in SQLite');
+  assert.equal(wsStats.tasks.activeCount, 0, 'resolved scheduler tasks must be evicted from active working set');
+  assert.ok(wsStats.tasks.storedCount >= 1, 'resolved scheduler tasks must remain persisted in SQLite');
+  assert.equal(wsStats.subagents.activeCount, 0, 'completed subagents must be evicted from active working set');
+  assert.ok(wsStats.subagents.storedCount >= 1, 'completed subagents must remain persisted in SQLite');
+
+  const sleepTurnAfterEvict = await (await fetch(`${baseUrl}/sessions/wd-sleep-1/turn`, { headers: authHeaders })).json();
+  assert.equal(sleepTurnAfterEvict.turn?.status, 'completed');
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities + Entity-Changelog-CatchUp + WorkingSet-Eviction).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

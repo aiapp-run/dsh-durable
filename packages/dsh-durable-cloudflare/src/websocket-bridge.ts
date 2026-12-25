@@ -295,6 +295,29 @@ export function createHibernatableSessionBridge(
         lastSentEntitySeq = lastReplayedEntitySeq;
         nextEntitySeq = Math.max(cursor, lastReplayedEntitySeq + 1);
         entitySyncTruncated = truncated;
+      } else {
+        const bufferedEntities = inFlightEntityBuffers.get(ws);
+        if (!sendFailed && bufferedEntities !== undefined) {
+          for (const ch of bufferedEntities) {
+            if (lastSentEntitySeq !== undefined && ch.entitySeq <= lastSentEntitySeq) continue;
+            if (
+              !trySendJson(ws, {
+                type: 'entity/update',
+                entitySeq: ch.entitySeq,
+                sessionId,
+                entityType: ch.entityType,
+                entityId: ch.entityId,
+                op: ch.op,
+                rev: ch.rev,
+                ...(ch.value !== undefined ? { value: ch.value } : {}),
+              })
+            ) {
+              sendFailed = true;
+              break;
+            }
+            lastSentEntitySeq = ch.entitySeq;
+          }
+        }
       }
 
       ws.serializeAttachment({
@@ -362,6 +385,7 @@ export function createHibernatableSessionBridge(
           v: 1,
           sessionId,
           lastSentSeq: lastSeq,
+          ...(attachment.lastSentEntitySeq !== undefined ? { lastSentEntitySeq: attachment.lastSentEntitySeq } : {}),
           ...(attachment.presence !== undefined ? { presence: attachment.presence } : {}),
         } satisfies HibernatableSessionAttachment);
       }
