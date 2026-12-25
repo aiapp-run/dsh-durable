@@ -131,3 +131,52 @@ test('createNodeDurableHttpServer serves REST endpoints and live SSE session cat
     await runtime.shutdown();
   }
 });
+
+test('createNodeDurableHttpServer enforces fail-closed authorize and executes turns over HTTP', async () => {
+  const runtime = await createNodeDurableRuntime({
+    turns: {
+      model: {
+        async generateStep() {
+          return { text: 'Node turn answer' };
+        },
+      },
+      tools: {
+        async execute() {
+          return { isError: false, value: {}, content: [{ type: 'text', text: '{}' }] };
+        },
+      },
+    },
+  });
+  const httpServer = createNodeDurableHttpServer({
+    runtime,
+    sseHeartbeatMs: 15,
+    authorize(req) {
+      return req.headers['x-token'] === 'ok'
+        ? { ok: true }
+        : { ok: false, status: 401, error: 'token_required' };
+    },
+  });
+  const { url } = await httpServer.listen(0, '127.0.0.1');
+  try {
+    const denied = await fetch(`${url}/health`);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.headers.get('x-content-type-options'), 'nosniff');
+
+    const headers = { 'x-token': 'ok', 'content-type': 'application/json' };
+    assert.equal(
+      (await fetch(`${url}/sessions`, { method: 'POST', headers, body: JSON.stringify({ id: 'node-turn-s1' }) })).status,
+      201,
+    );
+    const turnRes = await fetch(`${url}/sessions/node-turn-s1/turns`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ requestId: 'req-nt-1', prompt: 'Hi Node' }),
+    });
+    assert.equal(turnRes.status, 200);
+    const stateRes = await fetch(`${url}/sessions/node-turn-s1/turn`, { headers: { 'x-token': 'ok' } });
+    assert.equal(((await stateRes.json()) as { turn: { status: string } }).turn.status, 'completed');
+  } finally {
+    await httpServer.close();
+    await runtime.shutdown();
+  }
+});

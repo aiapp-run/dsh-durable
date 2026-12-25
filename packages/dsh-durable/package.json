@@ -21,6 +21,10 @@
       "types": "./dist/harness.d.ts",
       "default": "./dist/harness.js"
     },
+    "./turn-runner": {
+      "types": "./dist/turn-runner.d.ts",
+      "default": "./dist/turn-runner.js"
+    },
     "./session-stream": {
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"

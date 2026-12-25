@@ -6,9 +6,11 @@ import {
   dispatchControlPlaneRequest,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
+  type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
   type DurablePolicyRuntime,
   type DurableToolApprovalLedger,
+  type DurableTurnRunner,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import type { NodeDurableRuntime } from './node-runtime.ts';
@@ -19,8 +21,11 @@ export interface NodeDurableHttpServerOptions {
   readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'> & {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+    readonly turnRunner?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
   };
   readonly maxBodyBytes?: number;
+  readonly authorize?: (req: IncomingMessage, url: URL) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
+  readonly sseHeartbeatMs?: number;
 }
 
 export interface NodeDurableHttpServer {
@@ -37,6 +42,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
   });
   res.end(JSON.stringify(body));
 }
@@ -129,8 +135,12 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new RangeError(`maxBodyBytes must be a positive safe integer, got ${String(maxBodyBytes)}`);
   }
+  const sseHeartbeatMs = options.sseHeartbeatMs;
+  if (sseHeartbeatMs !== undefined && (!Number.isSafeInteger(sseHeartbeatMs) || sseHeartbeatMs < 1)) {
+    throw new RangeError(`sseHeartbeatMs must be a positive safe integer, got ${String(sseHeartbeatMs)}`);
+  }
 
-  const { sessionPersistence, durableHarness, approvals, policy } = options.runtime;
+  const { sessionPersistence, durableHarness, approvals, policy, turnRunner } = options.runtime;
   const activeSse = new Set<{ readonly controller: AbortController; readonly res: ServerResponse }>();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -140,6 +150,20 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
     } catch {
       sendJson(res, 400, { error: 'invalid_url' });
       return;
+    }
+
+    if (options.authorize !== undefined) {
+      let authDecision: ControlPlaneAuthResult;
+      try {
+        authDecision = await options.authorize(req, url);
+      } catch {
+        sendJson(res, 403, { error: 'authorization_failed' });
+        return;
+      }
+      if (!authDecision.ok) {
+        sendJson(res, authDecision.status ?? 403, { error: authDecision.error ?? 'unauthorized' });
+        return;
+      }
     }
 
     const segments = url.pathname.split('/').filter(Boolean);
@@ -178,7 +202,12 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       });
 
       let unsubscribe: (() => void) | undefined;
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
       const cleanup = (): void => {
+        if (heartbeatTimer !== undefined) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
         if (!controller.signal.aborted) {
           controller.abort();
         }
@@ -198,6 +227,18 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
           cleanup();
         }
       };
+
+      if (sseHeartbeatMs !== undefined) {
+        heartbeatTimer = setInterval(() => {
+          if (controller.signal.aborted || res.writableEnded) return;
+          try {
+            res.write(': ping\n\n');
+          } catch {
+            cleanup();
+          }
+        }, sseHeartbeatMs);
+        heartbeatTimer.unref?.();
+      }
 
       res.on('close', cleanup);
       res.on('error', cleanup);
@@ -236,6 +277,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         durableHarness,
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
+        ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {
         method,

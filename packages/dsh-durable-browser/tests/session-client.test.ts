@@ -4,6 +4,7 @@ import { createDurableSessionClient, type DurableWebSocketLike } from '../src/se
 
 class FakeClientSocket implements DurableWebSocketLike {
   readonly sent: unknown[] = [];
+  closed = false;
   private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
 
   send(data: string): void {
@@ -11,6 +12,7 @@ class FakeClientSocket implements DurableWebSocketLike {
   }
 
   close(): void {
+    this.closed = true;
     this.emit('close', {});
   }
 
@@ -186,5 +188,33 @@ test('createDurableSessionClient supports explicit rewind requestResume(0), dyna
   // Dynamic URL defaults sendResumeOnReconnect to false so upgrade ?afterSeq=1 is not duplicated.
   assert.deepEqual(sockets[1]!.sent, []);
 
+  client.close();
+});
+
+test('createDurableSessionClient enforces heartbeat watchdog reconnect and maxReconnectAttempts', async () => {
+  const sockets: FakeClientSocket[] = [];
+  const client = createDurableSessionClient({
+    url: 'wss://example.test/sessions/hb/ws',
+    initialReconnectDelayMs: 5,
+    maxReconnectDelayMs: 5,
+    heartbeatIntervalMs: 15,
+    heartbeatTimeoutMs: 20,
+    maxReconnectAttempts: 1,
+    createSocket() {
+      const sock = new FakeClientSocket();
+      sockets.push(sock);
+      return sock;
+    },
+  });
+
+  sockets[0]!.emit('open', {});
+  await new Promise(resolve => setTimeout(resolve, 55));
+  // Missed pong triggered heartbeat watchdog close + 1 reconnect attempt.
+  assert.equal(sockets[0]!.closed, true);
+  assert.equal(sockets.length, 2);
+
+  // If the second socket also closes without opening, maxReconnectAttempts: 1 transitions to closed.
+  sockets[1]!.emit('close', {});
+  assert.equal(client.state, 'closed');
   client.close();
 });

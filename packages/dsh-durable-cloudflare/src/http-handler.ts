@@ -5,9 +5,11 @@ import {
   dispatchControlPlaneRequest,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
+  type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
   type DurablePolicyRuntime,
   type DurableToolApprovalLedger,
+  type DurableTurnRunner,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import type { DshDurableObjectRuntime } from './do-harness.ts';
@@ -18,8 +20,10 @@ export interface DshDurableObjectFetchHandlerOptions {
   readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'> & {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+    readonly turnRunner?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
   };
   readonly maxBodyBytes?: number;
+  readonly authorize?: (request: Request) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
   readonly createWebSocketPair?: () => { readonly client: CfWebSocket; readonly server: CfWebSocket };
   readonly createUpgradeResponse?: (client: CfWebSocket) => Response;
 }
@@ -35,6 +39,7 @@ function jsonResponse(status: number, body: unknown): Response {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
     },
   });
 }
@@ -148,9 +153,20 @@ export function createDshDurableObjectFetchHandler(
     options.createUpgradeResponse ??
     ((client: CfWebSocket) => new Response(null, Object.assign({ status: 101 }, { webSocket: client })));
 
-  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy } = options.runtime;
+  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, turnRunner } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
+    if (options.authorize !== undefined) {
+      let authDecision: ControlPlaneAuthResult;
+      try {
+        authDecision = await options.authorize(request);
+      } catch {
+        return jsonResponse(403, { error: 'authorization_failed' });
+      }
+      if (!authDecision.ok) {
+        return jsonResponse(authDecision.status ?? 403, { error: authDecision.error ?? 'unauthorized' });
+      }
+    }
     let url: URL;
     try {
       url = new URL(request.url);
@@ -207,6 +223,7 @@ export function createDshDurableObjectFetchHandler(
         durableHarness,
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
+        ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {
         method,

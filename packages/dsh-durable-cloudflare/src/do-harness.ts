@@ -9,9 +9,14 @@ import {
   DurableStorageBackend,
   createDurableHarness,
   createDurableToolApprovalLedger,
+  createDurableTurnRunner,
   type DurableHarness,
   type DurablePolicyConfig,
   type DurableToolApprovalLedger,
+  type DurableTurnApprovalDecider,
+  type DurableTurnModelAdapter,
+  type DurableTurnRunner,
+  type DurableTurnToolExecutor,
 } from '@aiapp-dsh/dsh-durable-core';
 import { adaptCloudflareDurableStorage } from './adapters.ts';
 import { createHibernatableSessionBridge, type HibernatableSessionBridge } from './websocket-bridge.ts';
@@ -57,12 +62,21 @@ export class DshDurableObjectHarness {
   }
 }
 
+export interface DshDurableObjectTurnsConfig {
+  readonly model: DurableTurnModelAdapter;
+  readonly tools: DurableTurnToolExecutor;
+  readonly requireApproval?: DurableTurnApprovalDecider;
+  readonly maxSteps?: number;
+  readonly unitName?: string;
+}
+
 export interface DshDurableObjectRuntimeOptions {
   readonly state: Pick<DurableObjectState, 'blockConcurrencyWhile' | 'waitUntil'> &
     Partial<Pick<DurableObjectState, 'acceptWebSocket' | 'getWebSockets'>>;
   readonly storage: DurableObjectStorage;
   readonly backendName?: string;
   readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly turns?: DshDurableObjectTurnsConfig;
   readonly now?: () => number;
 }
 
@@ -75,6 +89,7 @@ export interface DshDurableObjectRuntime {
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
   readonly durableHarness: DurableHarness;
+  readonly turnRunner?: DurableTurnRunner;
   readonly websocketBridge?: HibernatableSessionBridge;
   readonly clock: DurableScheduleClock;
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
@@ -104,6 +119,7 @@ export async function createDshDurableObjectRuntime(
     let backend: DurableStorageBackend | undefined;
     let unregisterBackend: (() => void) | undefined;
     let approvals: DurableToolApprovalLedger | undefined;
+    let turnRunner: DurableTurnRunner | undefined;
     let websocketBridge: HibernatableSessionBridge | undefined;
 
     try {
@@ -135,6 +151,24 @@ export async function createDshDurableObjectRuntime(
         ...(options.now !== undefined ? { now: options.now } : {}),
       });
 
+      if (options.turns !== undefined) {
+        turnRunner = createDurableTurnRunner({
+          backend,
+          sessionPersistence,
+          durableHarness,
+          policy: ctx.durablePolicy,
+          approvals,
+          model: options.turns.model,
+          tools: options.turns.tools,
+          clock: adapted.clock,
+          ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
+          ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
+          ...(options.turns.unitName !== undefined ? { unitName: options.turns.unitName } : {}),
+          ...(options.now !== undefined ? { now: options.now } : {}),
+        });
+        await turnRunner.open();
+      }
+
       const acceptWebSocket = options.state.acceptWebSocket;
       const getWebSockets = options.state.getWebSockets;
       websocketBridge =
@@ -151,6 +185,7 @@ export async function createDshDurableObjectRuntime(
           : undefined;
 
       const bootedApprovals = approvals;
+      const bootedTurnRunner = turnRunner;
       const bootedBackend = backend;
       const bootedUnregister = unregisterBackend;
       const bootedBridge = websocketBridge;
@@ -171,6 +206,7 @@ export async function createDshDurableObjectRuntime(
           await step(() => harness.confirmWakeup());
         }
         await step(() => bootedBridge?.dispose());
+        await step(() => bootedTurnRunner?.close());
         await step(() => harness.flush());
         await step(() => bootedApprovals.close());
         await step(() => ctx.fiber.dispose());
@@ -188,12 +224,14 @@ export async function createDshDurableObjectRuntime(
         policy: ctx.durablePolicy,
         approvals,
         durableHarness,
+        ...(turnRunner !== undefined ? { turnRunner } : {}),
         ...(websocketBridge !== undefined ? { websocketBridge } : {}),
         clock: adapted.clock,
         hibernate,
       };
     } catch (error) {
       await Promise.resolve().then(() => websocketBridge?.dispose()).catch(() => undefined);
+      await turnRunner?.close().catch(() => undefined);
       await approvals?.close().catch(() => undefined);
       await ctx.fiber.dispose().catch(() => undefined);
       try {

@@ -12,6 +12,7 @@ import {
 
 export interface DshDurableObjectControllerOptions extends DshDurableObjectRuntimeOptions {
   readonly maxBodyBytes?: number;
+  readonly authorize?: DshDurableObjectFetchHandlerOptions['authorize'];
   readonly createWebSocketPair?: DshDurableObjectFetchHandlerOptions['createWebSocketPair'];
   readonly createUpgradeResponse?: DshDurableObjectFetchHandlerOptions['createUpgradeResponse'];
   readonly onCustomFetch?: (request: Request, runtime: DshDurableObjectRuntime) => Promise<Response | undefined>;
@@ -50,6 +51,7 @@ export function createDshDurableObjectController(
         const handler = createDshDurableObjectFetchHandler({
           runtime,
           ...(options.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
+          ...(options.authorize !== undefined ? { authorize: options.authorize } : {}),
           ...(options.createWebSocketPair !== undefined
             ? { createWebSocketPair: options.createWebSocketPair }
             : {}),

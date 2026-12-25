@@ -30,6 +30,9 @@ export interface DurableSessionClientOptions {
   readonly sendResumeOnReconnect?: boolean;
   readonly initialReconnectDelayMs?: number;
   readonly maxReconnectDelayMs?: number;
+  readonly maxReconnectAttempts?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly heartbeatTimeoutMs?: number;
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId: SessionId) => void;
   readonly onHarnessEvent?: (event: DurableHarnessEvent) => void;
@@ -98,6 +101,19 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
   if (!Number.isSafeInteger(maxDelayMs) || maxDelayMs < initialDelayMs) {
     throw new RangeError(`maxReconnectDelayMs must be >= initialReconnectDelayMs`);
   }
+  const maxReconnectAttempts = options.maxReconnectAttempts;
+  if (maxReconnectAttempts !== undefined && (!Number.isSafeInteger(maxReconnectAttempts) || maxReconnectAttempts < 0)) {
+    throw new RangeError(`maxReconnectAttempts must be a non-negative safe integer`);
+  }
+  const heartbeatIntervalMs = options.heartbeatIntervalMs;
+  if (heartbeatIntervalMs !== undefined && (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 1)) {
+    throw new RangeError(`heartbeatIntervalMs must be a positive safe integer`);
+  }
+  const heartbeatTimeoutMs =
+    options.heartbeatTimeoutMs ?? (heartbeatIntervalMs !== undefined ? Math.min(heartbeatIntervalMs, 5000) : undefined);
+  if (heartbeatTimeoutMs !== undefined && (!Number.isSafeInteger(heartbeatTimeoutMs) || heartbeatTimeoutMs < 1)) {
+    throw new RangeError(`heartbeatTimeoutMs must be a positive safe integer`);
+  }
 
   const createSocket: (url: string) => DurableWebSocketLike =
     options.createSocket ??
@@ -114,6 +130,8 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
   let hasConnectedOnce = false;
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
+  let heartbeatWatchdog: ReturnType<typeof setTimeout> | undefined;
   let currentSocket: DurableWebSocketLike | undefined;
   let detachSocketListeners: (() => void) | undefined;
 
@@ -154,8 +172,23 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     }
   };
 
+  const clearHeartbeatWatchdog = (): void => {
+    if (heartbeatWatchdog !== undefined) {
+      clearTimeout(heartbeatWatchdog);
+      heartbeatWatchdog = undefined;
+    }
+  };
+
+  const clearHeartbeatTimers = (): void => {
+    if (heartbeatInterval !== undefined) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = undefined;
+    }
+    clearHeartbeatWatchdog();
+  };
+
   const scheduleReconnect = (): void => {
-    if (closed || !reconnectEnabled) {
+    if (closed || !reconnectEnabled || (maxReconnectAttempts !== undefined && reconnectAttempt >= maxReconnectAttempts)) {
       setState('closed');
       return;
     }
@@ -199,6 +232,31 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       if (isReconnect && sendResumeOnReconnect) {
         sendFrame({ type: 'session/resume', afterSeq: nextSeq });
       }
+      clearHeartbeatTimers();
+      if (heartbeatIntervalMs !== undefined && heartbeatTimeoutMs !== undefined) {
+        heartbeatInterval = setInterval(() => {
+          if (closed || currentSocket !== ws || state !== 'connected') return;
+          if (!sendFrame({ type: 'ping' })) return;
+          if (heartbeatWatchdog === undefined) {
+            heartbeatWatchdog = setTimeout(() => {
+              heartbeatWatchdog = undefined;
+              if (closed || currentSocket !== ws) return;
+              clearHeartbeatTimers();
+              detachSocketListeners?.();
+              detachSocketListeners = undefined;
+              currentSocket = undefined;
+              try {
+                ws.close(4000, 'heartbeat_timeout');
+              } catch {
+                // Ignore close errors on stale socket.
+              }
+              scheduleReconnect();
+            }, heartbeatTimeoutMs);
+            tryUnrefTimer(heartbeatWatchdog);
+          }
+        }, heartbeatIntervalMs);
+        tryUnrefTimer(heartbeatInterval);
+      }
     };
 
     const onMessage = (rawEvent: unknown): void => {
@@ -214,6 +272,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
         }
         return;
       }
+      clearHeartbeatWatchdog();
 
       switch (parsed.frame.type) {
         case 'pong':
@@ -260,6 +319,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
 
     const onClose = (): void => {
       if (currentSocket !== ws) return;
+      clearHeartbeatTimers();
       detachSocketListeners?.();
       detachSocketListeners = undefined;
       currentSocket = undefined;
@@ -309,6 +369,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       if (closed) return;
       closed = true;
       clearReconnectTimer();
+      clearHeartbeatTimers();
       detachSocketListeners?.();
       detachSocketListeners = undefined;
       const ws = currentSocket;

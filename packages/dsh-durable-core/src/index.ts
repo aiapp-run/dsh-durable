@@ -8,6 +8,7 @@ export * from './bot-persist.ts';
 export * from './tool-approval.ts';
 export * from './durable-policy-plugin.ts';
 export * from './harness.ts';
+export * from './turn-runner.ts';
 export * from './session-stream.ts';
 export * from './ws-protocol.ts';
 export * from './control-plane.ts';

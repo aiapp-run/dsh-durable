@@ -9,6 +9,7 @@ import {
   DurableStorageBackend,
   createDurableHarness,
   createDurableToolApprovalLedger,
+  createDurableTurnRunner,
   dispatchControlPlaneRequest,
   openDurablePolicyRuntime,
   type DurableSqlHandle,
@@ -55,6 +56,24 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
   const approvals = createDurableToolApprovalLedger(backend);
   await approvals.open();
   const durableHarness = createDurableHarness({ sessionPersistence, policy, approvals });
+  const turns = createDurableTurnRunner({
+    backend,
+    sessionPersistence,
+    durableHarness,
+    policy,
+    approvals,
+    model: {
+      async generateStep() {
+        return { text: 'control-plane reply' };
+      },
+    },
+    tools: {
+      async execute() {
+        return { isError: false, value: {}, content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+  await turns.open();
 
   const call = (
     method: string,
@@ -63,7 +82,7 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
     query: Record<string, string | undefined> = {},
   ) =>
     dispatchControlPlaneRequest(
-      { sessionPersistence, durableHarness, approvals, policy, now: () => 5000 },
+      { sessionPersistence, durableHarness, approvals, policy, turns, now: () => 5000 },
       {
         method,
         pathname,
@@ -137,6 +156,26 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
     },
   );
 
+  // Turn control-plane endpoints: POST /sessions/:id/turns, GET /sessions/:id/turn, POST /sessions/:id/turns/resume.
+  assert.deepEqual(await call('POST', '/sessions', { id: 'cp-turn-1' }), {
+    status: 201,
+    body: { id: 'cp-turn-1', createdAt: 5000 },
+  });
+  assert.deepEqual(await call('GET', '/sessions/cp-turn-1/turn'), {
+    status: 200,
+    body: { turn: null },
+  });
+  const turnRes = await call('POST', '/sessions/cp-turn-1/turns', {
+    requestId: 'req-cp-turn-1',
+    prompt: 'Hello control plane',
+  });
+  assert.equal(turnRes.status, 200);
+  const turnStatus = await call('GET', '/sessions/cp-turn-1/turn');
+  assert.equal(turnStatus.status, 200);
+  assert.equal((turnStatus.body as { turn: { status: string } }).turn.status, 'completed');
+  assert.equal((await call('POST', '/sessions/cp-turn-1/turns/resume')).status, 404);
+
+  await turns.close();
   await approvals.close();
   await policy.close();
   await backend.close();

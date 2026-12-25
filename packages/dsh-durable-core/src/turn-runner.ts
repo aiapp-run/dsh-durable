@@ -1,0 +1,946 @@
+import {
+  SessionSeq,
+  type SessionEvent,
+  type SessionId,
+} from '@deepseek-ai/dsh-session';
+import {
+  SessionPersistenceNotFoundError,
+  type SessionHandle,
+  type SessionPersistence,
+} from '@deepseek-ai/dsh-session-persistence';
+import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
+import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
+import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
+import type { DurableHarness } from './harness.ts';
+import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
+import type { DurableScheduleClock } from './schedule-clock.ts';
+import type {
+  DurableToolApprovalLedger,
+  ToolApprovalRequest,
+} from './tool-approval.ts';
+
+type UserMessageData = SessionEvent<'user/message'>['data'];
+type MessageIdType = UserMessageData['id'];
+type ToolCallIdType = SessionEvent<'tool/call'>['data']['callId'];
+
+const TURNS_TABLE = 'turns';
+const DEFAULT_MAX_STEPS = 16;
+
+export class TurnAlreadyActiveError extends Error {
+  readonly sessionId: SessionId;
+
+  constructor(sessionId: SessionId) {
+    super(`Turn execution is already active for session "${sessionId}"`);
+    this.name = 'TurnAlreadyActiveError';
+    this.sessionId = sessionId;
+  }
+}
+
+export class NoResumableTurnError extends Error {
+  readonly sessionId: SessionId;
+
+  constructor(sessionId: SessionId) {
+    super(`No resumable turn found for session "${sessionId}"`);
+    this.name = 'NoResumableTurnError';
+    this.sessionId = sessionId;
+  }
+}
+
+export interface DurableTurnModelToolCall {
+  readonly callId: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+export interface DurableTurnModelStepResult {
+  readonly text?: string;
+  readonly toolCalls?: readonly DurableTurnModelToolCall[];
+  readonly provider?: string;
+  readonly model?: string;
+  readonly stopReason?: 'completed' | 'max-tokens';
+}
+
+export interface DurableTurnModelAdapter {
+  generateStep(input: {
+    readonly sessionId: SessionId;
+    readonly turn: number;
+    readonly step: number;
+    readonly events: readonly SessionEvent[];
+    readonly signal?: AbortSignal;
+  }): Promise<DurableTurnModelStepResult>;
+}
+
+export interface DurableTurnToolExecutor {
+  execute(input: {
+    readonly sessionId: SessionId;
+    readonly turn: number;
+    readonly step: number;
+    readonly callId: string;
+    readonly name: string;
+    readonly arguments: string;
+    readonly signal?: AbortSignal;
+  }): Promise<ToolExecutionResult>;
+}
+
+export type DurableTurnApprovalDecider = (
+  call: DurableTurnModelToolCall,
+  policy: { readonly sideEffect: DurableToolSideEffect; readonly replay: DurableToolReplayPolicy },
+) => ToolApprovalRequest | undefined;
+
+export type DurableTurnStatus =
+  | 'running'
+  | 'awaiting_approval'
+  | 'blocked_reconciliation'
+  | 'completed'
+  | 'failed';
+
+export interface DurableTurnPendingApproval {
+  readonly approvalId: string;
+  readonly callId: string;
+  readonly toolName: string;
+}
+
+export interface DurableTurnState {
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly sessionId: SessionId;
+  readonly turn: number;
+  readonly step: number;
+  readonly status: DurableTurnStatus;
+  readonly prompt: string;
+  readonly pendingApproval?: DurableTurnPendingApproval;
+  readonly blockedCallId?: string;
+  readonly errorCode?: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+interface StoredTurnRecord extends DurableTurnState {
+  readonly pendingApprovalToken?: string;
+  readonly pendingArguments?: string;
+}
+
+export interface DurableTurnSubmitInput {
+  readonly sessionId: SessionId;
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly fingerprint?: string;
+  readonly signal?: AbortSignal;
+}
+
+export type DurableTurnRunOutcome =
+  | { readonly status: 'completed'; readonly state: DurableTurnState }
+  | { readonly status: 'awaiting_approval'; readonly state: DurableTurnState; readonly approvalId: string }
+  | { readonly status: 'blocked_reconciliation'; readonly state: DurableTurnState; readonly callId: string }
+  | { readonly status: 'duplicate'; readonly duplicate: Exclude<RequestBeginResult, { kind: 'admitted' }> };
+
+export interface DurableTurnRunnerOptions {
+  readonly backend: StorageBackend;
+  readonly sessionPersistence: SessionPersistence;
+  readonly durableHarness: DurableHarness;
+  readonly policy: Pick<DurablePolicyRuntime, 'requests' | 'toolReplay' | 'reconcilers' | 'reconcileToolCall'>;
+  readonly approvals: DurableToolApprovalLedger;
+  readonly model: DurableTurnModelAdapter;
+  readonly tools: DurableTurnToolExecutor;
+  readonly requireApproval?: DurableTurnApprovalDecider;
+  readonly clock?: DurableScheduleClock;
+  readonly maxSteps?: number;
+  readonly unitName?: string;
+  readonly now?: () => number;
+}
+
+export interface DurableTurnRunner {
+  open(): Promise<void>;
+  submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome>;
+  resumeTurn(sessionId: SessionId, options?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome>;
+  scheduleResume(sessionId: SessionId, delayMs?: number): () => void;
+  getTurnState(sessionId: SessionId): DurableTurnState | undefined;
+  close(): Promise<void>;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+function isTurnStatus(value: unknown): value is DurableTurnStatus {
+  return (
+    value === 'running' ||
+    value === 'awaiting_approval' ||
+    value === 'blocked_reconciliation' ||
+    value === 'completed' ||
+    value === 'failed'
+  );
+}
+
+function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const turnId = Reflect.get(raw, 'turnId');
+  const requestId = Reflect.get(raw, 'requestId');
+  const sessionId = Reflect.get(raw, 'sessionId');
+  const turn = Reflect.get(raw, 'turn');
+  const step = Reflect.get(raw, 'step');
+  const status = Reflect.get(raw, 'status');
+  const prompt = Reflect.get(raw, 'prompt');
+  const createdAt = Reflect.get(raw, 'createdAt');
+  const updatedAt = Reflect.get(raw, 'updatedAt');
+  if (
+    typeof turnId !== 'string' ||
+    turnId.length === 0 ||
+    typeof requestId !== 'string' ||
+    requestId.length === 0 ||
+    typeof sessionId !== 'string' ||
+    sessionId.length === 0 ||
+    typeof turn !== 'number' ||
+    !Number.isSafeInteger(turn) ||
+    turn < 1 ||
+    typeof step !== 'number' ||
+    !Number.isSafeInteger(step) ||
+    step < 1 ||
+    !isTurnStatus(status) ||
+    typeof prompt !== 'string' ||
+    typeof createdAt !== 'number' ||
+    !Number.isSafeInteger(createdAt) ||
+    typeof updatedAt !== 'number' ||
+    !Number.isSafeInteger(updatedAt)
+  ) {
+    return undefined;
+  }
+  const pendingApprovalRaw = Reflect.get(raw, 'pendingApproval');
+  let pendingApproval: DurableTurnPendingApproval | undefined;
+  if (pendingApprovalRaw !== undefined) {
+    if (!isPlainRecord(pendingApprovalRaw)) return undefined;
+    const approvalId = Reflect.get(pendingApprovalRaw, 'approvalId');
+    const callId = Reflect.get(pendingApprovalRaw, 'callId');
+    const toolName = Reflect.get(pendingApprovalRaw, 'toolName');
+    if (
+      typeof approvalId !== 'string' ||
+      approvalId.length === 0 ||
+      typeof callId !== 'string' ||
+      callId.length === 0 ||
+      typeof toolName !== 'string' ||
+      toolName.length === 0
+    ) {
+      return undefined;
+    }
+    pendingApproval = { approvalId, callId, toolName };
+  }
+  const pendingApprovalToken = Reflect.get(raw, 'pendingApprovalToken');
+  const pendingArguments = Reflect.get(raw, 'pendingArguments');
+  const blockedCallId = Reflect.get(raw, 'blockedCallId');
+  const errorCode = Reflect.get(raw, 'errorCode');
+  return {
+    turnId,
+    requestId,
+    sessionId: sessionId as SessionId,
+    turn,
+    step,
+    status,
+    prompt,
+    createdAt,
+    updatedAt,
+    ...(pendingApproval !== undefined ? { pendingApproval } : {}),
+    ...(typeof pendingApprovalToken === 'string' ? { pendingApprovalToken } : {}),
+    ...(typeof pendingArguments === 'string' ? { pendingArguments } : {}),
+    ...(typeof blockedCallId === 'string' ? { blockedCallId } : {}),
+    ...(typeof errorCode === 'string' ? { errorCode } : {}),
+  };
+}
+
+function redactTurnState(record: StoredTurnRecord): DurableTurnState {
+  return {
+    turnId: record.turnId,
+    requestId: record.requestId,
+    sessionId: record.sessionId,
+    turn: record.turn,
+    step: record.step,
+    status: record.status,
+    prompt: record.prompt,
+    ...(record.pendingApproval !== undefined ? { pendingApproval: record.pendingApproval } : {}),
+    ...(record.blockedCallId !== undefined ? { blockedCallId: record.blockedCallId } : {}),
+    ...(record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function makeMessageId(): MessageIdType {
+  return crypto.randomUUID() as MessageIdType;
+}
+
+function buildToolResultEvent(
+  seq: number,
+  time: number,
+  turn: number,
+  step: number,
+  callId: string,
+  result: ToolExecutionResult,
+): SessionEvent<'tool/result'> {
+  const brandedCallId = callId as ToolCallIdType;
+  return {
+    type: 'tool/result',
+    seq: SessionSeq(seq),
+    time,
+    surfaceOp: 'append',
+    data: {
+      turn,
+      step,
+      message: {
+        id: makeMessageId(),
+        role: 'tool',
+        toolCallId: brandedCallId,
+        content: [...result.content],
+        source: { kind: 'tool', callId: brandedCallId },
+        ...(result.isError ? { isError: true } : {}),
+      },
+      ...(result.isError
+        ? {
+            error: {
+              name: result.error.info?.name ?? 'ToolExecutionError',
+              code: result.error.info?.code ?? 'TOOL_EXECUTION_FAILED',
+              reason: result.error.message,
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+function analyzeOpenLog(events: readonly SessionEvent[]): {
+  readonly highestTurn: number;
+  readonly openTurn: number | null;
+  readonly openStep: number | null;
+  readonly hasAssistantInOpenStep: boolean;
+  readonly unansweredCalls: readonly DurableTurnModelToolCall[];
+} {
+  let highestTurn = 0;
+  let openTurn: number | null = null;
+  let openStep: number | null = null;
+  let hasAssistantInOpenStep = false;
+  const openStepCalls: DurableTurnModelToolCall[] = [];
+  const answeredCallIds = new Set<string>();
+
+  for (const event of events) {
+    switch (event.type) {
+      case 'turn/start':
+        if (event.data.turn > highestTurn) highestTurn = event.data.turn;
+        openTurn = event.data.turn;
+        openStep = null;
+        hasAssistantInOpenStep = false;
+        openStepCalls.length = 0;
+        answeredCallIds.clear();
+        break;
+      case 'turn/end':
+        openTurn = null;
+        openStep = null;
+        hasAssistantInOpenStep = false;
+        openStepCalls.length = 0;
+        answeredCallIds.clear();
+        break;
+      case 'step/start':
+        openStep = event.data.step;
+        hasAssistantInOpenStep = false;
+        openStepCalls.length = 0;
+        answeredCallIds.clear();
+        break;
+      case 'step/end':
+        openStep = null;
+        hasAssistantInOpenStep = false;
+        openStepCalls.length = 0;
+        answeredCallIds.clear();
+        break;
+      case 'assistant/message':
+        if (openStep !== null && event.data.step === openStep) {
+          hasAssistantInOpenStep = true;
+        }
+        break;
+      case 'tool/call':
+        if (openStep !== null && event.data.step === openStep) {
+          openStepCalls.push({
+            callId: event.data.callId,
+            name: event.data.name,
+            arguments: event.data.arguments,
+          });
+        }
+        break;
+      case 'tool/result':
+        answeredCallIds.add(event.data.message.toolCallId);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return {
+    highestTurn,
+    openTurn,
+    openStep,
+    hasAssistantInOpenStep,
+    unansweredCalls: openStepCalls.filter(call => !answeredCallIds.has(call.callId)),
+  };
+}
+
+/**
+ * Create a runtime-agnostic `DurableTurnRunner` coordinating idempotent turn
+ * submission, streaming event persistence, tool replay & approval pauses, and
+ * crash/hibernation resumption.
+ */
+export function createDurableTurnRunner(options: DurableTurnRunnerOptions): DurableTurnRunner {
+  const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+  if (!Number.isSafeInteger(maxSteps) || maxSteps < 1) {
+    throw new RangeError(`maxSteps must be a positive safe integer, got ${String(maxSteps)}`);
+  }
+  const unitName = options.unitName ?? 'dsh_durable_turns';
+  const now = options.now ?? (() => Date.now());
+
+  let unit: KvUnit | undefined;
+  let opening: Promise<void> | undefined;
+  let closed = false;
+  const records = new Map<SessionId, StoredTurnRecord>();
+  const activeSessions = new Set<SessionId>();
+  const scheduledTimers = new Set<() => void>();
+
+  const assertOpen = (): KvUnit => {
+    if (closed || unit === undefined) {
+      throw new Error('DurableTurnRunner is not open');
+    }
+    return unit;
+  };
+
+  const saveRecord = async (record: StoredTurnRecord): Promise<StoredTurnRecord> => {
+    const kv = assertOpen();
+    await kv.putRecord(TURNS_TABLE, record.sessionId, record);
+    records.set(record.sessionId, record);
+    return record;
+  };
+
+  const appendAndFlush = async (handle: SessionHandle, batch: readonly SessionEvent[]): Promise<void> => {
+    if (batch.length === 0) return;
+    await options.durableHarness.events.appendAndPublish(handle, batch);
+    await handle.flush();
+  };
+
+  const executeToolCallsInStep = async (
+    handle: SessionHandle,
+    sessionId: SessionId,
+    record: StoredTurnRecord,
+    calls: readonly DurableTurnModelToolCall[],
+    seqRef: { value: number },
+    signal: AbortSignal | undefined,
+    approvedCallIds?: ReadonlySet<string>,
+  ): Promise<
+    | { readonly kind: 'done'; readonly record: StoredTurnRecord }
+    | { readonly kind: 'paused'; readonly outcome: DurableTurnRunOutcome }
+  > => {
+    let current = record;
+    for (const call of calls) {
+      signal?.throwIfAborted();
+      if (!approvedCallIds?.has(call.callId) && !options.policy.toolReplay.hasCall(call.callId) && options.requireApproval !== undefined) {
+        const approvalReq = options.requireApproval(call, options.policy.toolReplay.getToolPolicy(call.name));
+        if (approvalReq !== undefined) {
+          const grant = await options.approvals.issue(approvalReq);
+          current = await saveRecord({
+            ...current,
+            status: 'awaiting_approval',
+            pendingApproval: {
+              approvalId: grant.id,
+              callId: call.callId,
+              toolName: call.name,
+            },
+            pendingApprovalToken: grant.token,
+            pendingArguments: call.arguments,
+            blockedCallId: undefined,
+            updatedAt: now(),
+          });
+          return {
+            kind: 'paused',
+            outcome: {
+              status: 'awaiting_approval',
+              state: redactTurnState(current),
+              approvalId: grant.id,
+            },
+          };
+        }
+      }
+
+      const verdict = await options.policy.toolReplay.prepareExecution(call.callId, call.name);
+      if (verdict.action === 'return_recorded') {
+        const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, verdict.result);
+        await appendAndFlush(handle, [ev]);
+        continue;
+      }
+      if (verdict.action === 'return_reconciled') {
+        const result: ToolExecutionResult = {
+          value: verdict.receipt,
+          content: [{ type: 'text', text: JSON.stringify(verdict.receipt) }],
+          isError: false,
+        };
+        const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, result);
+        await appendAndFlush(handle, [ev]);
+        continue;
+      }
+      if (verdict.action === 'block') {
+        current = await saveRecord({
+          ...current,
+          status: 'blocked_reconciliation',
+          blockedCallId: call.callId,
+          updatedAt: now(),
+        });
+        return {
+          kind: 'paused',
+          outcome: {
+            status: 'blocked_reconciliation',
+            state: redactTurnState(current),
+            callId: call.callId,
+          },
+        };
+      }
+
+      const execResult = await options.tools.execute({
+        sessionId,
+        turn: current.turn,
+        step: current.step,
+        callId: call.callId,
+        name: call.name,
+        arguments: call.arguments,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+      await options.policy.toolReplay.recordResult(call.callId, execResult);
+      const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, execResult);
+      await appendAndFlush(handle, [ev]);
+    }
+    return { kind: 'done', record: current };
+  };
+
+  const runStepsFrom = async (
+    handle: SessionHandle,
+    sessionId: SessionId,
+    initialRecord: StoredTurnRecord,
+    startStep: number,
+    stepAlreadyOpen: boolean,
+    seqRef: { value: number },
+    signal: AbortSignal | undefined,
+  ): Promise<DurableTurnRunOutcome> => {
+    let current = initialRecord;
+    let step = startStep;
+    let isStepOpen = stepAlreadyOpen;
+
+    while (step <= maxSteps) {
+      signal?.throwIfAborted();
+      current = await saveRecord({
+        ...current,
+        step,
+        status: 'running',
+        blockedCallId: undefined,
+        pendingApproval: undefined,
+        pendingApprovalToken: undefined,
+        pendingArguments: undefined,
+        updatedAt: now(),
+      });
+
+      if (!isStepOpen) {
+        await appendAndFlush(handle, [
+          { type: 'step/start', seq: SessionSeq(seqRef.value++), time: now(), data: { turn: current.turn, step } },
+        ]);
+      }
+      isStepOpen = false;
+
+      const history = (await handle.read(0)).events;
+      const modelResult = await options.model.generateStep({
+        sessionId,
+        turn: current.turn,
+        step,
+        events: history,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+
+      const toolCalls = modelResult.toolCalls ?? [];
+      const content: Array<
+        | { readonly type: 'text'; readonly text: string }
+        | { readonly type: 'tool-call'; readonly id: ToolCallIdType; readonly name: string; readonly arguments: string }
+      > = [];
+      if (modelResult.text !== undefined && modelResult.text.length > 0) {
+        content.push({ type: 'text', text: modelResult.text });
+      }
+      for (const call of toolCalls) {
+        content.push({
+          type: 'tool-call',
+          id: call.callId as ToolCallIdType,
+          name: call.name,
+          arguments: call.arguments,
+        });
+      }
+
+      const stepTime = now();
+      const stepEvents: SessionEvent[] = [
+        {
+          type: 'assistant/message',
+          seq: SessionSeq(seqRef.value++),
+          time: stepTime,
+          surfaceOp: 'append',
+          data: {
+            turn: current.turn,
+            step,
+            stream: [],
+            message: {
+              id: makeMessageId(),
+              role: 'assistant',
+              content,
+              source: {
+                kind: 'model',
+                provider: modelResult.provider ?? 'durable',
+                model: modelResult.model ?? 'default',
+              },
+            },
+          },
+        },
+        ...toolCalls.map(call => ({
+          type: 'tool/call' as const,
+          seq: SessionSeq(seqRef.value++),
+          time: stepTime,
+          data: {
+            turn: current.turn,
+            step,
+            callId: call.callId as ToolCallIdType,
+            name: call.name,
+            arguments: call.arguments,
+          },
+        })),
+      ];
+      await appendAndFlush(handle, stepEvents);
+
+      if (toolCalls.length === 0) {
+        const endTime = now();
+        await appendAndFlush(handle, [
+          { type: 'step/end', seq: SessionSeq(seqRef.value++), time: endTime, data: { turn: current.turn, step } },
+          {
+            type: 'turn/end',
+            seq: SessionSeq(seqRef.value++),
+            time: endTime,
+            data: { turn: current.turn, reason: { kind: modelResult.stopReason ?? 'completed' } },
+          },
+        ]);
+        current = await saveRecord({
+          ...current,
+          status: 'completed',
+          updatedAt: endTime,
+        });
+        await options.policy.requests.complete(current.requestId, {
+          turnId: current.turnId,
+          turn: current.turn,
+          status: 'completed',
+        });
+        return { status: 'completed', state: redactTurnState(current) };
+      }
+
+      const stepExec = await executeToolCallsInStep(handle, sessionId, current, toolCalls, seqRef, signal);
+      if (stepExec.kind === 'paused') {
+        return stepExec.outcome;
+      }
+      current = stepExec.record;
+      await appendAndFlush(handle, [
+        { type: 'step/end', seq: SessionSeq(seqRef.value++), time: now(), data: { turn: current.turn, step } },
+      ]);
+      step += 1;
+    }
+
+    const endTime = now();
+    await appendAndFlush(handle, [
+      {
+        type: 'turn/end',
+        seq: SessionSeq(seqRef.value++),
+        time: endTime,
+        data: { turn: current.turn, reason: { kind: 'max-tokens' } },
+      },
+    ]);
+    current = await saveRecord({
+      ...current,
+      status: 'completed',
+      updatedAt: endTime,
+    });
+    await options.policy.requests.complete(current.requestId, {
+      turnId: current.turnId,
+      turn: current.turn,
+      status: 'completed',
+    });
+    return { status: 'completed', state: redactTurnState(current) };
+  };
+
+  return {
+    open() {
+      if (unit !== undefined) return Promise.resolve();
+      if (opening !== undefined) return opening;
+      opening = (async () => {
+        if (options.backend.kv === undefined) {
+          throw new Error('StorageBackend does not provide kv facet');
+        }
+        closed = false;
+        const openedUnit = await options.backend.kv.open({
+          name: unitName,
+          version: 1,
+          tables: [TURNS_TABLE],
+          hasGlobal: false,
+        });
+        unit = openedUnit;
+        const snapshot = await openedUnit.loadAll();
+        const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
+        for (const raw of Object.values(rawTable)) {
+          const parsed = parseStoredTurnRecord(raw);
+          if (parsed !== undefined) {
+            records.set(parsed.sessionId, parsed);
+          }
+        }
+      })().finally(() => {
+        opening = undefined;
+      });
+      return opening;
+    },
+
+    async submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> {
+      assertOpen();
+      if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
+        throw new TypeError('submitTurn requires a non-empty requestId');
+      }
+      if (typeof input.prompt !== 'string' || input.prompt.length === 0) {
+        throw new TypeError('submitTurn requires a non-empty prompt');
+      }
+      const stat = await options.sessionPersistence.stat(input.sessionId);
+      if (stat === undefined) {
+        throw new SessionPersistenceNotFoundError(input.sessionId);
+      }
+
+      const begin = await options.policy.requests.begin(input.requestId, input.fingerprint ?? input.prompt);
+      if (begin.kind !== 'admitted') {
+        return { status: 'duplicate', duplicate: begin };
+      }
+
+      if (activeSessions.has(input.sessionId)) {
+        await options.policy.requests.fail(input.requestId, 'TurnAlreadyActiveError').catch(() => undefined);
+        throw new TurnAlreadyActiveError(input.sessionId);
+      }
+      activeSessions.add(input.sessionId);
+
+      const signal = input.signal;
+      let handle: SessionHandle | undefined;
+      let currentRecord: StoredTurnRecord | undefined;
+      try {
+        handle = await options.sessionPersistence.open(
+          input.sessionId,
+          'write',
+          signal !== undefined ? { signal } : undefined,
+        );
+        const existing = (await handle.read(0, undefined, signal !== undefined ? { signal } : undefined)).events;
+        const analysis = analyzeOpenLog(existing);
+        const turnNumber = analysis.highestTurn + 1;
+        const seqRef = { value: existing.length };
+        const startedAt = now();
+
+        currentRecord = await saveRecord({
+          turnId: crypto.randomUUID(),
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          turn: turnNumber,
+          step: 1,
+          status: 'running',
+          prompt: input.prompt,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        });
+
+        await appendAndFlush(handle, [
+          { type: 'turn/start', seq: SessionSeq(seqRef.value++), time: startedAt, data: { turn: turnNumber } },
+          {
+            type: 'user/message',
+            seq: SessionSeq(seqRef.value++),
+            time: startedAt,
+            surfaceOp: 'append',
+            data: {
+              id: makeMessageId(),
+              role: 'user',
+              content: [{ type: 'text', text: input.prompt }],
+              source: { kind: 'user' },
+            },
+          },
+        ]);
+
+        return await runStepsFrom(handle, input.sessionId, currentRecord, 1, false, seqRef, signal);
+      } catch (error) {
+        const errorCode =
+          error instanceof Error && error.name.length > 0 ? error.name : 'turn_execution_failed';
+        if (currentRecord !== undefined) {
+          await saveRecord({
+            ...currentRecord,
+            status: 'failed',
+            errorCode,
+            updatedAt: now(),
+          }).catch(() => undefined);
+        }
+        await options.policy.requests.fail(input.requestId, errorCode).catch(() => undefined);
+        throw error;
+      } finally {
+        await handle?.close().catch(() => undefined);
+        activeSessions.delete(input.sessionId);
+      }
+    },
+
+    async resumeTurn(sessionId: SessionId, resumeOptions?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome> {
+      assertOpen();
+      const stored = records.get(sessionId);
+      if (stored === undefined || stored.status === 'completed' || stored.status === 'failed') {
+        throw new NoResumableTurnError(sessionId);
+      }
+      if (activeSessions.has(sessionId)) {
+        throw new TurnAlreadyActiveError(sessionId);
+      }
+      activeSessions.add(sessionId);
+
+      const signal = resumeOptions?.signal;
+      let handle: SessionHandle | undefined;
+      let currentRecord: StoredTurnRecord = stored;
+      try {
+        handle = await options.sessionPersistence.open(
+          sessionId,
+          'write',
+          signal !== undefined ? { signal } : undefined,
+        );
+        const events = (await handle.read(0, undefined, signal !== undefined ? { signal } : undefined)).events;
+        const seqRef = { value: events.length };
+        const analysis = analyzeOpenLog(events);
+        const currentStep = analysis.openStep ?? stored.step;
+        let remainingCalls = [...analysis.unansweredCalls];
+        const approvedCallIds = new Set<string>();
+
+        if (stored.status === 'awaiting_approval' && stored.pendingApproval !== undefined) {
+          const approvalId = stored.pendingApproval.approvalId;
+          const pendingCallId = stored.pendingApproval.callId;
+          const grant = options.approvals.get(approvalId);
+          if (grant !== undefined && grant.status === 'pending' && (grant.expiresAt === null || grant.expiresAt > now())) {
+            return {
+              status: 'awaiting_approval',
+              state: redactTurnState(stored),
+              approvalId,
+            };
+          }
+          if (grant !== undefined && grant.status === 'approved' && stored.pendingApprovalToken !== undefined) {
+            await options.approvals.redeem(approvalId, stored.pendingApprovalToken);
+            approvedCallIds.add(pendingCallId);
+            currentRecord = await saveRecord({
+              ...stored,
+              status: 'running',
+              pendingApproval: undefined,
+              pendingApprovalToken: undefined,
+              pendingArguments: undefined,
+              updatedAt: now(),
+            });
+          } else {
+            const denialReason = grant ? `APPROVAL_${grant.status.toUpperCase()}` : 'APPROVAL_MISSING';
+            const deniedResult: ToolExecutionResult = {
+              isError: true,
+              content: [{ type: 'text', text: `Tool call ${stored.pendingApproval.toolName} rejected (${denialReason}).` }],
+              error: {
+                message: `Tool approval ${denialReason}`,
+                info: { name: 'ToolApprovalRejectedError', code: denialReason },
+              },
+            };
+            await appendAndFlush(handle, [
+              buildToolResultEvent(seqRef.value++, now(), stored.turn, currentStep, pendingCallId, deniedResult),
+            ]);
+            remainingCalls = remainingCalls.filter(call => call.callId !== pendingCallId);
+            currentRecord = await saveRecord({
+              ...stored,
+              status: 'running',
+              pendingApproval: undefined,
+              pendingApprovalToken: undefined,
+              pendingArguments: undefined,
+              updatedAt: now(),
+            });
+          }
+        }
+
+        if (analysis.hasAssistantInOpenStep) {
+          if (remainingCalls.length > 0) {
+            const stepExec = await executeToolCallsInStep(
+              handle,
+              sessionId,
+              currentRecord,
+              remainingCalls,
+              seqRef,
+              signal,
+              approvedCallIds,
+            );
+            if (stepExec.kind === 'paused') {
+              return stepExec.outcome;
+            }
+            currentRecord = stepExec.record;
+          }
+          await appendAndFlush(handle, [
+            { type: 'step/end', seq: SessionSeq(seqRef.value++), time: now(), data: { turn: currentRecord.turn, step: currentStep } },
+          ]);
+          return await runStepsFrom(handle, sessionId, currentRecord, currentStep + 1, false, seqRef, signal);
+        }
+
+        return await runStepsFrom(
+          handle,
+          sessionId,
+          currentRecord,
+          currentStep,
+          analysis.openStep !== null,
+          seqRef,
+          signal,
+        );
+      } catch (error) {
+        const errorCode =
+          error instanceof Error && error.name.length > 0 ? error.name : 'turn_resume_failed';
+        currentRecord = await saveRecord({
+          ...currentRecord,
+          status: 'failed',
+          errorCode,
+          updatedAt: now(),
+        }).catch(() => currentRecord);
+        await options.policy.requests.fail(currentRecord.requestId, errorCode).catch(() => undefined);
+        throw error;
+      } finally {
+        await handle?.close().catch(() => undefined);
+        activeSessions.delete(sessionId);
+      }
+    },
+
+    scheduleResume(sessionId: SessionId, delayMs = 0): () => void {
+      if (options.clock === undefined) {
+        throw new Error('scheduleResume requires DurableTurnRunnerOptions.clock');
+      }
+      let cancelTimer: (() => void) | undefined;
+      const wrappedCancel = (): void => {
+        scheduledTimers.delete(wrappedCancel);
+        cancelTimer?.();
+      };
+      cancelTimer = options.clock.createTimer(() => {
+        scheduledTimers.delete(wrappedCancel);
+        void this.resumeTurn(sessionId).catch(() => undefined);
+      }, delayMs);
+      scheduledTimers.add(wrappedCancel);
+      return wrappedCancel;
+    },
+
+    getTurnState(sessionId: SessionId): DurableTurnState | undefined {
+      const record = records.get(sessionId);
+      return record === undefined ? undefined : redactTurnState(record);
+    },
+
+    async close(): Promise<void> {
+      await opening?.catch(() => undefined);
+      if (closed) return;
+      closed = true;
+      for (const cancel of [...scheduledTimers]) {
+        cancel();
+      }
+      scheduledTimers.clear();
+      await unit?.close();
+      unit = undefined;
+    },
+  };
+}

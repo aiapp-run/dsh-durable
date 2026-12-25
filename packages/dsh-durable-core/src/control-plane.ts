@@ -8,6 +8,11 @@ import {
 import { UnknownToolCallError, type DurablePolicyRuntime } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
 import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
+import { NoResumableTurnError, TurnAlreadyActiveError, type DurableTurnRunner } from './turn-runner.ts';
+
+export type ControlPlaneAuthResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status?: number; readonly error?: string };
 
 export type ControlPlaneBodyResult =
   | { readonly ok: true; readonly value: Record<string, unknown> }
@@ -30,6 +35,7 @@ export interface ControlPlaneDeps {
   readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
   readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
   readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+  readonly turns?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
   readonly now?: () => number;
 }
 
@@ -76,7 +82,7 @@ export async function dispatchControlPlaneRequest(
   deps: ControlPlaneDeps,
   req: ControlPlaneRequest,
 ): Promise<ControlPlaneJsonResponse> {
-  const { sessionPersistence, durableHarness, approvals, policy } = deps;
+  const { sessionPersistence, durableHarness, approvals, policy, turns } = deps;
   const now = deps.now ?? (() => Date.now());
   const segments = req.pathname.split('/').filter(Boolean);
   const method = req.method.toUpperCase();
@@ -238,6 +244,83 @@ export async function dispatchControlPlaneRequest(
       } catch (error) {
         if (error instanceof SessionPersistenceNotFoundError) {
           return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (error instanceof SessionAlreadyOwnedError) {
+          return { status: 409, body: { error: 'session_already_owned' } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 3 && segments[2] === 'turn') {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (turns === undefined) return { status: 501, body: { error: 'turns_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      return { status: 200, body: { turn: turns.getTurnState(sessionId) ?? null } };
+    }
+
+    if (segments.length === 3 && segments[2] === 'turns') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (turns === undefined) return { status: 501, body: { error: 'turns_unavailable' } };
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const requestIdRaw = Reflect.get(body.value, 'requestId');
+      const promptRaw = Reflect.get(body.value, 'prompt');
+      const fingerprintRaw = Reflect.get(body.value, 'fingerprint');
+      if (typeof requestIdRaw !== 'string' || requestIdRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_request_id' } };
+      }
+      if (typeof promptRaw !== 'string' || promptRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_prompt' } };
+      }
+      if (fingerprintRaw !== undefined && typeof fingerprintRaw !== 'string') {
+        return { status: 400, body: { error: 'invalid_fingerprint' } };
+      }
+      try {
+        const outcome = await turns.submitTurn({
+          sessionId,
+          requestId: requestIdRaw,
+          prompt: promptRaw,
+          ...(fingerprintRaw !== undefined ? { fingerprint: fingerprintRaw } : {}),
+        });
+        if (outcome.status === 'duplicate') {
+          if (outcome.duplicate.kind === 'conflict') {
+            return { status: 409, body: { outcome } };
+          }
+          return { status: 200, body: { outcome } };
+        }
+        const status = outcome.status === 'completed' ? 200 : 202;
+        return { status, body: { outcome } };
+      } catch (error) {
+        if (error instanceof SessionPersistenceNotFoundError) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (error instanceof TurnAlreadyActiveError) {
+          return { status: 409, body: { error: 'turn_already_active' } };
+        }
+        if (error instanceof SessionAlreadyOwnedError) {
+          return { status: 409, body: { error: 'session_already_owned' } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 4 && segments[2] === 'turns' && segments[3] === 'resume') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (turns === undefined) return { status: 501, body: { error: 'turns_unavailable' } };
+      try {
+        const outcome = await turns.resumeTurn(sessionId);
+        const status = outcome.status === 'completed' ? 200 : 202;
+        return { status, body: { outcome } };
+      } catch (error) {
+        if (error instanceof NoResumableTurnError) {
+          return { status: 404, body: { error: 'no_resumable_turn' } };
+        }
+        if (error instanceof TurnAlreadyActiveError) {
+          return { status: 409, body: { error: 'turn_already_active' } };
         }
         if (error instanceof SessionAlreadyOwnedError) {
           return { status: 409, body: { error: 'session_already_owned' } };

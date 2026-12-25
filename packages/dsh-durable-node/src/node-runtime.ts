@@ -8,18 +8,32 @@ import {
   DurableStorageBackend,
   createDurableHarness,
   createDurableToolApprovalLedger,
+  createDurableTurnRunner,
   type DurableAlarmHandle,
   type DurableHarness,
   type DurableKvHandle,
   type DurablePolicyConfig,
   type DurableToolApprovalLedger,
+  type DurableTurnApprovalDecider,
+  type DurableTurnModelAdapter,
+  type DurableTurnRunner,
+  type DurableTurnToolExecutor,
 } from '@aiapp-dsh/dsh-durable-core';
 import { createNodeSqliteHandle, createNodeSqliteKvHandle, type NodeSqliteHandle } from './sqlite-handle.ts';
+
+export interface NodeDurableTurnsConfig {
+  readonly model: DurableTurnModelAdapter;
+  readonly tools: DurableTurnToolExecutor;
+  readonly requireApproval?: DurableTurnApprovalDecider;
+  readonly maxSteps?: number;
+  readonly unitName?: string;
+}
 
 export interface NodeDurableRuntimeOptions {
   readonly filename?: string;
   readonly backendName?: string;
   readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly turns?: NodeDurableTurnsConfig;
   readonly now?: () => number;
 }
 
@@ -33,6 +47,7 @@ export interface NodeDurableRuntime {
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
   readonly durableHarness: DurableHarness;
+  readonly turnRunner?: DurableTurnRunner;
   readonly clock: DurableScheduleClock;
   shutdown(): Promise<void>;
 }
@@ -110,6 +125,7 @@ export async function createNodeDurableRuntime(
   let backend: DurableStorageBackend | undefined;
   let unregisterBackend: (() => void) | undefined;
   let approvals: DurableToolApprovalLedger | undefined;
+  let turnRunner: DurableTurnRunner | undefined;
 
   try {
     await ctx.plugin(Storage);
@@ -132,7 +148,33 @@ export async function createNodeDurableRuntime(
     );
     await approvals.open();
 
+    const durableHarness = createDurableHarness({
+      sessionPersistence,
+      policy: ctx.durablePolicy,
+      approvals,
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+
+    if (options.turns !== undefined) {
+      turnRunner = createDurableTurnRunner({
+        backend,
+        sessionPersistence,
+        durableHarness,
+        policy: ctx.durablePolicy,
+        approvals,
+        model: options.turns.model,
+        tools: options.turns.tools,
+        clock,
+        ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
+        ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
+        ...(options.turns.unitName !== undefined ? { unitName: options.turns.unitName } : {}),
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      });
+      await turnRunner.open();
+    }
+
     const bootedApprovals = approvals;
+    const bootedTurnRunner = turnRunner;
     const bootedBackend = backend;
     const bootedUnregister = unregisterBackend;
 
@@ -148,6 +190,7 @@ export async function createNodeDurableRuntime(
         }
       };
       await step(() => alarm.deleteAlarm());
+      await step(() => bootedTurnRunner?.close());
       await step(() => sessionPersistence.flush());
       await step(() => clock.flush());
       await step(() => bootedApprovals.close());
@@ -157,13 +200,6 @@ export async function createNodeDurableRuntime(
       await step(() => sql.close());
       if (firstError !== undefined) throw firstError;
     };
-
-    const durableHarness = createDurableHarness({
-      sessionPersistence,
-      policy: ctx.durablePolicy,
-      approvals,
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    });
 
     return {
       ctx,
@@ -175,12 +211,14 @@ export async function createNodeDurableRuntime(
       policy: ctx.durablePolicy,
       approvals,
       durableHarness,
+      ...(turnRunner !== undefined ? { turnRunner } : {}),
       clock,
       shutdown,
     };
   } catch (error) {
     shutDown = true;
     await alarm.deleteAlarm().catch(() => undefined);
+    await turnRunner?.close().catch(() => undefined);
     await approvals?.close().catch(() => undefined);
     await ctx.fiber.dispose().catch(() => undefined);
     try {

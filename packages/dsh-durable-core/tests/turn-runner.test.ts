@@ -1,0 +1,356 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Context } from '@deepseek-ai/cordis';
+import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
+import { Storage } from '@deepseek-ai/dsh-storage';
+import { openDurablePolicyRuntime } from '../src/durable-policy-plugin.ts';
+import { createDurableHarness } from '../src/harness.ts';
+import { DurableScheduleClock } from '../src/schedule-clock.ts';
+import { DurableSessionPersistence } from '../src/session-persistence.ts';
+import { DurableStorageBackend } from '../src/storage-backend.ts';
+import { createDurableToolApprovalLedger } from '../src/tool-approval.ts';
+import {
+  NoResumableTurnError,
+  createDurableTurnRunner,
+} from '../src/turn-runner.ts';
+import { createTestSqliteHandle } from './sqlite-test-handle.ts';
+
+test('DurableTurnRunner executes multi-step turn, deduplicates retries, and persists valid session logs', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sessionPersistence = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const durableHarness = createDurableHarness({ sessionPersistence, policy, approvals });
+
+  const sid = SessionId('turn-e2e-1');
+  const h = await sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await h.close();
+
+  let modelCalls = 0;
+  let toolCalls = 0;
+  const streamedEvents: SessionEvent[] = [];
+  const unsub = await durableHarness.events.subscribeWithCatchUp(sid, {
+    afterSeq: 0,
+    onEvent: ev => streamedEvents.push(ev),
+  });
+
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence,
+    durableHarness,
+    policy,
+    approvals,
+    model: {
+      async generateStep({ step }) {
+        modelCalls += 1;
+        if (step === 1) {
+          return {
+            text: 'Checking document',
+            toolCalls: [{ callId: 'call-read-1', name: 'read_doc', arguments: '{"id":"doc-1"}' }],
+          };
+        }
+        return { text: 'Document summary complete.' };
+      },
+    },
+    tools: {
+      async execute({ callId, name }) {
+        toolCalls += 1;
+        assert.equal(callId, 'call-read-1');
+        assert.equal(name, 'read_doc');
+        return {
+          isError: false,
+          value: { content: 'hello world' },
+          content: [{ type: 'text', text: 'hello world' }],
+        };
+      },
+    },
+  });
+  await runner.open();
+  policy.toolReplay.registerToolPolicy('read_doc', { sideEffect: 'read' });
+
+  const res = await runner.submitTurn({
+    sessionId: sid,
+    requestId: 'req-turn-1',
+    prompt: 'Summarize doc-1',
+  });
+  assert.equal(res.status, 'completed');
+  assert.equal(modelCalls, 2);
+  assert.equal(toolCalls, 1);
+  assert.equal(res.state.status, 'completed');
+  assert.equal(res.state.turn, 1);
+  assert.equal(res.state.step, 2);
+
+  // Idempotent retry with same requestId + prompt returns duplicate without running model/tool.
+  const dup = await runner.submitTurn({
+    sessionId: sid,
+    requestId: 'req-turn-1',
+    prompt: 'Summarize doc-1',
+  });
+  assert.equal(dup.status, 'duplicate');
+  assert.equal(modelCalls, 2);
+  assert.equal(toolCalls, 1);
+
+  // Conflicting fingerprint returns conflict duplicate.
+  const conflict = await runner.submitTurn({
+    sessionId: sid,
+    requestId: 'req-turn-1',
+    prompt: 'Different prompt',
+  });
+  assert.equal(conflict.status, 'duplicate');
+  if (conflict.status === 'duplicate') {
+    assert.equal(conflict.duplicate.kind, 'conflict');
+  }
+
+  // Re-open read handle to verify upstream validateStoredEvents accepts every persisted event.
+  const readHandle = await sessionPersistence.open(sid, 'read');
+  const stored = (await readHandle.read(0)).events;
+  await readHandle.close();
+  assert.equal(streamedEvents.length, stored.length);
+  assert.deepEqual(
+    stored.map(e => e.type),
+    [
+      'turn/start',
+      'user/message',
+      'step/start',
+      'assistant/message',
+      'tool/call',
+      'tool/result',
+      'step/end',
+      'step/start',
+      'assistant/message',
+      'step/end',
+      'turn/end',
+    ],
+  );
+
+  await assert.rejects(() => runner.resumeTurn(sid), NoResumableTurnError);
+
+  unsub();
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner blocks crashed billing tool on resume, avoids re-execution, and completes after reconcile', async () => {
+  const sql = createTestSqliteHandle();
+  const sid = SessionId('turn-crash-bill');
+
+  // Phase 1: Simulate a crash right after tool/call + prepareExecution(in-flight) were persisted.
+  {
+    const ctx1 = new Context();
+    await ctx1.plugin(Storage);
+    const backend1 = new DurableStorageBackend(sql);
+    const sp1 = new DurableSessionPersistence(ctx1, sql);
+    const policy1 = await openDurablePolicyRuntime(backend1);
+    const approvals1 = createDurableToolApprovalLedger(backend1);
+    await approvals1.open();
+    const harness1 = createDurableHarness({ sessionPersistence: sp1, policy: policy1, approvals: approvals1 });
+    const h = await sp1.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+    await h.close();
+
+    let execCount = 0;
+    const runner1 = createDurableTurnRunner({
+      backend: backend1,
+      sessionPersistence: sp1,
+      durableHarness: harness1,
+      policy: policy1,
+      approvals: approvals1,
+      model: {
+        async generateStep() {
+          return {
+            text: 'Charging account',
+            toolCalls: [{ callId: 'call-bill-crash', name: 'charge_credits', arguments: '{"amount":10}' }],
+          };
+        },
+      },
+      tools: {
+        async execute() {
+          execCount += 1;
+          throw new Error('simulated worker crash mid-billing');
+        },
+      },
+    });
+    await runner1.open();
+    policy1.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+    await assert.rejects(
+      () => runner1.submitTurn({ sessionId: sid, requestId: 'req-bill-1', prompt: 'Charge 10' }),
+      /simulated worker crash/,
+    );
+    assert.equal(execCount, 1);
+
+    // Close runner1 and put turn status back to running as if the process died abruptly before writing failed status.
+    await runner1.close();
+    const unit = await backend1.kv.open({ name: 'dsh_durable_turns', version: 1, tables: ['turns'], hasGlobal: false });
+    const snap = await unit.loadAll();
+    const existing = snap.tables['turns']?.[sid] as Record<string, unknown>;
+    await unit.putRecord('turns', sid, { ...existing, status: 'running', errorCode: undefined });
+    await unit.close();
+
+    await approvals1.close();
+    await policy1.close();
+    await backend1.close();
+    await ctx1.fiber.dispose();
+  }
+
+  // Phase 2: Reopen fresh runtime on same SQLite DB -> resumeTurn blocks billing tool, then completes after reconcile.
+  const ctx2 = new Context();
+  await ctx2.plugin(Storage);
+  const backend2 = new DurableStorageBackend(sql);
+  const sp2 = new DurableSessionPersistence(ctx2, sql);
+  const policy2 = await openDurablePolicyRuntime(backend2);
+  const approvals2 = createDurableToolApprovalLedger(backend2);
+  await approvals2.open();
+  const harness2 = createDurableHarness({ sessionPersistence: sp2, policy: policy2, approvals: approvals2 });
+
+  let resumedExecCount = 0;
+  const runner2 = createDurableTurnRunner({
+    backend: backend2,
+    sessionPersistence: sp2,
+    durableHarness: harness2,
+    policy: policy2,
+    approvals: approvals2,
+    model: {
+      async generateStep({ step }) {
+        assert.equal(step, 2);
+        return { text: 'Billing reconciled and confirmed.' };
+      },
+    },
+    tools: {
+      async execute() {
+        resumedExecCount += 1;
+        throw new Error('must never re-execute blocked billing call');
+      },
+    },
+  });
+  await runner2.open();
+  policy2.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+
+  const blocked = await runner2.resumeTurn(sid);
+  assert.equal(blocked.status, 'blocked_reconciliation');
+  if (blocked.status === 'blocked_reconciliation') {
+    assert.equal(blocked.callId, 'call-bill-crash');
+  }
+  assert.equal(resumedExecCount, 0);
+
+  policy2.reconcilers.register({
+    kind: 'billing',
+    async reconcile(operationId) {
+      return { ok: true, status: 'completed', receipt: { operationId, settled: true } };
+    },
+  });
+  await policy2.reconcileToolCall('call-bill-crash', 'billing', 'tx-reconciled-1');
+
+  const completed = await runner2.resumeTurn(sid);
+  assert.equal(completed.status, 'completed');
+  assert.equal(resumedExecCount, 0);
+
+  await runner2.close();
+  await approvals2.close();
+  await policy2.close();
+  await backend2.close();
+  await ctx2.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner pauses for tool approval, redacts token, and resumes via alarm clock', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+  const clock = new DurableScheduleClock(
+    { async setAlarm() {}, async deleteAlarm() {} },
+    work => {
+      void work;
+    },
+  );
+
+  const sid = SessionId('turn-approval-1');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  let executedDestructive = 0;
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    clock,
+    requireApproval(call, toolPolicy) {
+      if (toolPolicy.sideEffect === 'destructive') {
+        return { v: 1, tool: call.name };
+      }
+      return undefined;
+    },
+    model: {
+      async generateStep({ step }) {
+        if (step === 1) {
+          return {
+            text: 'Need approval to delete.',
+            toolCalls: [{ callId: 'call-del-1', name: 'delete_bucket', arguments: '{"name":"tmp"}' }],
+          };
+        }
+        return { text: 'Bucket deleted.' };
+      },
+    },
+    tools: {
+      async execute() {
+        executedDestructive += 1;
+        return { isError: false, value: { deleted: true }, content: [{ type: 'text', text: 'deleted' }] };
+      },
+    },
+  });
+  await runner.open();
+  policy.toolReplay.registerToolPolicy('delete_bucket', { sideEffect: 'destructive' });
+
+  const paused = await runner.submitTurn({
+    sessionId: sid,
+    requestId: 'req-del-1',
+    prompt: 'Delete tmp bucket',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(executedDestructive, 0);
+
+  const publicState = runner.getTurnState(sid);
+  assert.ok(publicState?.pendingApproval);
+  assert.equal('pendingApprovalToken' in (publicState as object), false);
+
+  const pendingGrant = approvals.listPending()[0]!;
+  assert.equal(pendingGrant.id, publicState.pendingApproval.approvalId);
+  await approvals.decide(pendingGrant.id, pendingGrant.token, 'approve');
+
+  // Schedule alarm wakeup and fire it.
+  runner.scheduleResume(sid, 10);
+  clock.fire();
+  for (let i = 0; i < 40 && runner.getTurnState(sid)?.status !== 'completed'; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  const finalState = runner.getTurnState(sid);
+  assert.equal(finalState?.status, 'completed');
+  assert.equal(executedDestructive, 1);
+
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});

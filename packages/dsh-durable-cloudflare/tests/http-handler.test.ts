@@ -274,6 +274,25 @@ test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover,
     result: { ok: true, status: 'completed', receipt: { operationId: 'op-http-1', settled: true } },
   });
 
+  // Fail-closed authorize hook blocks unauthenticated requests and throwing authorizers.
+  const authedHandler = createDshDurableObjectFetchHandler({
+    runtime,
+    authorize(req) {
+      if (req.headers.get('authorization') === 'Bearer secret') return { ok: true };
+      if (req.headers.get('x-throw') === '1') throw new Error('auth backend down');
+      return { ok: false, status: 401, error: 'missing_bearer' };
+    },
+  });
+  const unauthRes = await authedHandler(new Request('https://do.test/health'));
+  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(await unauthRes.json(), { error: 'missing_bearer' });
+  assert.equal((await authedHandler(new Request('https://do.test/health', { headers: { 'x-throw': '1' } }))).status, 403);
+  assert.equal(
+    (await authedHandler(new Request('https://do.test/health', { headers: { authorization: 'Bearer secret' } }))).status,
+    200,
+  );
+
   await runtime.hibernate();
   sql.close();
 });
