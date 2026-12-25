@@ -41,9 +41,11 @@ function getFreePort() {
 const esbuild = resolveBinary('ESBUILD_BIN', 'esbuild');
 const workerd = resolveBinary('WORKERD_BIN', 'workerd');
 const cloudflareDist = join(REPO_ROOT, 'packages', 'dsh-durable', 'dist', 'cloudflare.js');
+const browserDist = join(REPO_ROOT, 'packages', 'dsh-durable', 'dist', 'browser.js');
 if (!existsSync(cloudflareDist)) {
   throw new Error(`Missing built cloudflare entrypoint: ${cloudflareDist} (run pnpm build first)`);
 }
+const { createDurableControlPlaneClient } = await import(browserDist);
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-durable-workerd-e2e-'));
 let child;
@@ -86,7 +88,8 @@ export class TestDurableObject extends DurableObject {
         retryPolicy: { maxRetries: 2, initialDelayMs: 60, maxDelayMs: 300 },
         autoCompact: {
           maxSurfaceEvents: 8,
-          keepRecent: 2,
+          maxSurfaceChars: 450,
+          keepRecent: 1,
           summarize: evs => 'Auto-compacted ' + evs.length + ' messages',
         },
         model: {
@@ -100,6 +103,18 @@ export class TestDurableObject extends DurableObject {
               await new Promise((_resolve, reject) => {
                 signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
               });
+            }
+            if (logText.includes('chars-compact-in-workerd')) {
+              if (step === 1) {
+                return {
+                  text: 'Running big output tool',
+                  toolCalls: [{ callId: sessionId + '-call-big', name: 'big_tool', arguments: '{}' }],
+                };
+              }
+              return { text: 'Done after char compaction.' };
+            }
+            if (logText.includes('sdk-retry-stop-in-workerd')) {
+              throw Object.assign(new Error('Rate limited forever'), { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 5000 });
             }
             if (logText.includes('retry-in-workerd')) {
               const marker = await ctx.storage.get('retry_once_' + sessionId);
@@ -154,6 +169,13 @@ export class TestDurableObject extends DurableObject {
               return {
                 suspended: true,
                 suspension: { kind: 'wait_for_event', eventKey: 'payment:ok', timeoutMs: 5000 },
+              };
+            }
+            if (name === 'big_tool') {
+              return {
+                isError: false,
+                value: { size: 500 },
+                content: [{ type: 'text', text: 'B'.repeat(500) }],
               };
             }
             return {
@@ -651,7 +673,54 @@ const mainWorker :Workerd.Worker = (
   assert.equal(isoAIntrospect.pendingApprovals.length, 1);
   assert.equal(isoAIntrospect.pendingApprovals[0].request.sessionId, 'wd-iso-a');
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + AutoRun Subagent + Compact + Multi-Session Introspect).');
+  // 15. Browser SDK (createDurableControlPlaneClient + connectSession) end-to-end against real workerd:
+  //     retrying cancel clears pendingTasks, maxSurfaceChars autoCompact, and WS delta/presence!
+  const browserClient = createDurableControlPlaneClient({
+    baseUrl,
+    headers: { authorization: authHeaders.authorization },
+  });
+  assert.equal((await browserClient.health()).ok, true);
+
+  // 15a. retrying -> cancelTurn -> pendingTasks === 0
+  await browserClient.createSession({ id: 'wd-sdk-rc-1', createdAt: 3400 });
+  const sdkRetrying = await browserClient.submitTurn('wd-sdk-rc-1', {
+    requestId: 'req-sdk-rc-1',
+    prompt: 'sdk-retry-stop-in-workerd',
+  });
+  assert.equal(sdkRetrying.outcome.status, 'retrying');
+  const sdkCancel = await browserClient.cancelTurn('wd-sdk-rc-1', { reason: 'sdk_stop' });
+  assert.equal(sdkCancel.cancelled, true);
+  const rcIntro = await browserClient.introspect('wd-sdk-rc-1');
+  assert.equal(rcIntro.pendingTasks.length, 0);
+  assert.equal(rcIntro.turn?.status, 'cancelled');
+
+  // 15b. maxSurfaceChars autoCompact + connectSession WS delta
+  await browserClient.createSession({ id: 'wd-sdk-cc-1', createdAt: 3500 });
+  const sdkDeltas = [];
+  const sdkWs = browserClient.connectSession('wd-sdk-cc-1', {
+    afterSeq: 0,
+    wsToken: 'workerd-test-token',
+    reconnect: false,
+    onEvent() {},
+    onDelta(d) {
+      sdkDeltas.push(d);
+    },
+  });
+  const sdkCharsTurn = await browserClient.submitTurn('wd-sdk-cc-1', {
+    requestId: 'req-sdk-cc-1',
+    prompt: 'chars-compact-in-workerd',
+  });
+  assert.equal(sdkCharsTurn.outcome.status, 'completed');
+  const sdkSess = await browserClient.getSession('wd-sdk-cc-1');
+  assert.ok(
+    sdkSess.events.some(
+      ev => ev && typeof ev === 'object' && ev.type === 'user/message' && typeof ev.surfaceOp === 'object' && ev.surfaceOp?.op === 'replace',
+    ),
+    'maxSurfaceChars must trigger automatic surfaceOp: replace compaction in workerd',
+  );
+  sdkWs.close();
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

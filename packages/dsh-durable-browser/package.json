@@ -24,6 +24,10 @@
     "./session-client": {
       "types": "./dist/session-client.d.ts",
       "default": "./dist/session-client.js"
+    },
+    "./control-plane-client": {
+      "types": "./dist/control-plane-client.d.ts",
+      "default": "./dist/control-plane-client.js"
     }
   },
   "dependencies": {

@@ -51,6 +51,7 @@ export interface DurableSubagentCoordinatorOptions {
   readonly scheduler?: Pick<DurableTaskScheduler, 'waitForEvent' | 'signalEvent'>;
   readonly observer?: DurableObserver;
   readonly runChild?: (record: DurableSubagentRecord) => Promise<unknown>;
+  readonly keepAlive?: (work: Promise<unknown>) => void;
   readonly maxDelegationDepth?: number;
   readonly retentionMs?: number;
   readonly maxHistoryRecords?: number;
@@ -394,7 +395,8 @@ export function createDurableSubagentCoordinator(
       });
 
       if (input.autoRun === true && spawned.record.status === 'running' && options.runChild !== undefined) {
-        void this.run(spawned.record.id).catch(() => undefined);
+        const bg = this.run(spawned.record.id).catch(() => undefined);
+        options.keepAlive?.(bg);
         return { ...spawned, autoStarted: true };
       }
       return spawned;

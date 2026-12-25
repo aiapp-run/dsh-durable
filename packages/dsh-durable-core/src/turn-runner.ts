@@ -191,6 +191,7 @@ export interface DurableTurnState {
   readonly errorCode?: string;
   readonly retryAttempt?: number;
   readonly nextRetryAt?: number;
+  readonly pendingRetryTaskId?: string;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -232,7 +233,8 @@ export interface DurableTurnRetryPolicy {
 }
 
 export interface DurableTurnAutoCompactConfig {
-  readonly maxSurfaceEvents: number;
+  readonly maxSurfaceEvents?: number;
+  readonly maxSurfaceChars?: number;
   readonly keepRecent?: number;
   readonly summarize: (events: readonly SessionEvent[]) => Promise<string> | string;
 }
@@ -503,6 +505,7 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
   const errorCode = Reflect.get(raw, 'errorCode');
   const retryAttempt = Reflect.get(raw, 'retryAttempt');
   const nextRetryAt = Reflect.get(raw, 'nextRetryAt');
+  const pendingRetryTaskId = Reflect.get(raw, 'pendingRetryTaskId');
   return {
     turnId,
     requestId,
@@ -521,6 +524,7 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
     ...(typeof errorCode === 'string' ? { errorCode } : {}),
     ...(typeof retryAttempt === 'number' && Number.isSafeInteger(retryAttempt) && retryAttempt >= 0 ? { retryAttempt } : {}),
     ...(typeof nextRetryAt === 'number' && Number.isSafeInteger(nextRetryAt) && nextRetryAt >= 0 ? { nextRetryAt } : {}),
+    ...(typeof pendingRetryTaskId === 'string' && pendingRetryTaskId.length > 0 ? { pendingRetryTaskId } : {}),
   };
 }
 
@@ -539,9 +543,39 @@ function redactTurnState(record: StoredTurnRecord): DurableTurnState {
     ...(record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
     ...(record.retryAttempt !== undefined ? { retryAttempt: record.retryAttempt } : {}),
     ...(record.nextRetryAt !== undefined ? { nextRetryAt: record.nextRetryAt } : {}),
+    ...(record.pendingRetryTaskId !== undefined ? { pendingRetryTaskId: record.pendingRetryTaskId } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
+}
+
+function estimateContentChars(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const block of content) {
+    if (typeof block !== 'object' || block === null) continue;
+    const text = Reflect.get(block, 'text');
+    if (typeof text === 'string') total += text.length;
+    const args = Reflect.get(block, 'arguments');
+    if (typeof args === 'string') total += args.length;
+    const name = Reflect.get(block, 'name');
+    if (typeof name === 'string') total += name.length;
+  }
+  return total;
+}
+
+function estimateEventContentChars(event: SessionEvent): number {
+  switch (event.type) {
+    case 'user/message':
+      return estimateContentChars(event.data.content);
+    case 'assistant/message':
+    case 'tool/result':
+    case 'system/message':
+    case 'developer/message':
+      return estimateContentChars(event.data.message.content);
+    default:
+      return 0;
+  }
 }
 
 const RETRYABLE_FAILURE_CODES = new Set([
@@ -748,6 +782,18 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   }
   if (maxHistoryRecords !== undefined && (!Number.isSafeInteger(maxHistoryRecords) || maxHistoryRecords < 0)) {
     throw new RangeError(`maxHistoryRecords must be a non-negative safe integer, got ${String(maxHistoryRecords)}`);
+  }
+  if (options.autoCompact !== undefined) {
+    const { maxSurfaceEvents, maxSurfaceChars } = options.autoCompact;
+    if (maxSurfaceEvents === undefined && maxSurfaceChars === undefined) {
+      throw new RangeError('autoCompact requires maxSurfaceEvents or maxSurfaceChars');
+    }
+    if (maxSurfaceEvents !== undefined && (!Number.isSafeInteger(maxSurfaceEvents) || maxSurfaceEvents < 1)) {
+      throw new RangeError(`autoCompact.maxSurfaceEvents must be a positive safe integer, got ${String(maxSurfaceEvents)}`);
+    }
+    if (maxSurfaceChars !== undefined && (!Number.isSafeInteger(maxSurfaceChars) || maxSurfaceChars < 1)) {
+      throw new RangeError(`autoCompact.maxSurfaceChars must be a positive safe integer, got ${String(maxSurfaceChars)}`);
+    }
   }
   const unitName = options.unitName ?? 'dsh_durable_turns';
   const now = options.now ?? (() => Date.now());
@@ -1198,10 +1244,24 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
       let history = (await handle.read(0)).events;
       if (options.autoCompact !== undefined) {
-        const activeCount = computeActiveSurfaceSeqs(history).filter(
+        const activeSurface = computeActiveSurfaceSeqs(history).filter(
           seq => history[seq]?.type !== 'system/message',
-        ).length;
-        if (activeCount >= options.autoCompact.maxSurfaceEvents) {
+        );
+        const activeCount = activeSurface.length;
+        let activeChars = 0;
+        if (options.autoCompact.maxSurfaceChars !== undefined) {
+          for (const seq of activeSurface) {
+            const ev = history[seq];
+            if (ev !== undefined) {
+              activeChars += estimateEventContentChars(ev);
+            }
+          }
+        }
+        const hitCount =
+          options.autoCompact.maxSurfaceEvents !== undefined && activeCount >= options.autoCompact.maxSurfaceEvents;
+        const hitChars =
+          options.autoCompact.maxSurfaceChars !== undefined && activeChars >= options.autoCompact.maxSurfaceChars;
+        if (hitCount || hitChars) {
           try {
             const compacted = await compactOpenSessionHandle({
               handle,
@@ -1266,6 +1326,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
             status: 'retrying',
             retryAttempt,
             nextRetryAt: retryAt,
+            pendingRetryTaskId: task.id,
             errorCode: retryInfo.code,
             updatedAt: pausedAt,
           });
@@ -1291,11 +1352,16 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
       const modelEnd = now();
       signal?.throwIfAborted();
-      if (current.retryAttempt !== undefined || current.nextRetryAt !== undefined) {
+      if (
+        current.retryAttempt !== undefined ||
+        current.nextRetryAt !== undefined ||
+        current.pendingRetryTaskId !== undefined
+      ) {
         current = await saveRecord({
           ...current,
           retryAttempt: 0,
           nextRetryAt: undefined,
+          pendingRetryTaskId: undefined,
           errorCode: undefined,
           updatedAt: modelEnd,
         });
@@ -1480,6 +1546,9 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       pendingApprovalToken: undefined,
       pendingArguments: undefined,
       pendingSuspension: undefined,
+      pendingRetryTaskId: undefined,
+      retryAttempt: undefined,
+      nextRetryAt: undefined,
       blockedCallId: undefined,
       updatedAt: endTime,
     });
@@ -1952,6 +2021,9 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         stored.pendingSuspension !== undefined
       ) {
         await options.scheduler?.cancelTask(stored.pendingSuspension.taskId).catch(() => undefined);
+      }
+      if (stored.status === 'retrying' && stored.pendingRetryTaskId !== undefined) {
+        await options.scheduler?.cancelTask(stored.pendingRetryTaskId).catch(() => undefined);
       }
       const handle = await options.sessionPersistence.open(sessionId, 'write');
       try {

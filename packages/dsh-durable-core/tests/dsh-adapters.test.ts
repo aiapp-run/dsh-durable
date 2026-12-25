@@ -241,3 +241,106 @@ test('createDshLlmTurnAdapter + createDshToolExecutorAdapter handle streaming, p
 
   sql.close();
 });
+
+test('DurableTurnRunner cancelTurn clears pendingRetryTaskId and autoCompact triggers via maxSurfaceChars', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+  const scheduler = createDurableTaskScheduler({ backend });
+  await scheduler.open();
+
+  // 1. Retrying turn cancelled via cancelTurn() must cancel its pending resume_turn task in scheduler.
+  const sidRetry = SessionId('retry-cancel-1');
+  const hr = await sp.create({ version: SESSION_FORMAT_VERSION, id: sidRetry, createdAt: 1000, isSeeded: false });
+  await hr.close();
+
+  const runnerRetry = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    scheduler,
+    retryPolicy: { maxRetries: 3, initialDelayMs: 5_000, maxDelayMs: 10_000 },
+    model: {
+      async generateStep() {
+        throw Object.assign(new Error('rate limit'), { code: 'RATE_LIMIT', status: 429 });
+      },
+    },
+    tools: {
+      async execute() {
+        return { isError: false, value: {}, content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+  await runnerRetry.open();
+  const retrying = await runnerRetry.submitTurn({ sessionId: sidRetry, requestId: 'req-rc-1', prompt: 'Retry then cancel' });
+  assert.equal(retrying.status, 'retrying');
+  assert.equal(scheduler.listPending(sidRetry).length, 1);
+
+  const cancelled = await runnerRetry.cancelTurn(sidRetry, 'user_abort');
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.state?.status, 'cancelled');
+  assert.equal(scheduler.listPending(sidRetry).length, 0);
+  await runnerRetry.close();
+
+  // 2. autoCompact triggers via maxSurfaceChars even with few events when tool output is large.
+  const sidChars = SessionId('chars-compact-1');
+  const hc = await sp.create({ version: SESSION_FORMAT_VERSION, id: sidChars, createdAt: 1000, isSeeded: false });
+  await hc.close();
+
+  const seenStep2Messages: number[] = [];
+  const runnerChars = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    scheduler,
+    autoCompact: {
+      maxSurfaceChars: 100,
+      keepRecent: 1,
+      summarize: evs => `Chars-compacted ${evs.length}`,
+    },
+    model: {
+      async generateStep({ step, events }) {
+        if (step === 1) {
+          return {
+            text: 'Running big tool',
+            toolCalls: [{ callId: 'call-big-1', name: 'big_tool', arguments: '{}' }],
+          };
+        }
+        seenStep2Messages.push(deriveModelMessagesFromEvents(events).length);
+        return { text: 'Done after char compaction.' };
+      },
+    },
+    tools: {
+      async execute() {
+        return {
+          isError: false,
+          value: { ok: true },
+          content: [{ type: 'text', text: 'x'.repeat(200) }],
+        };
+      },
+    },
+  });
+  await runnerChars.open();
+  const done = await runnerChars.submitTurn({ sessionId: sidChars, requestId: 'req-cc-1', prompt: 'Big output' });
+  assert.equal(done.status, 'completed');
+  // 3 surface events (user, assistant, 200-char tool/result) > 100 chars -> compacted 2 + kept 1 = 2 messages.
+  assert.deepEqual(seenStep2Messages, [2]);
+
+  await runnerChars.close();
+  await scheduler.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});

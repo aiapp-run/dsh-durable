@@ -89,6 +89,17 @@ export interface DshDurableObjectRuntimeOptions {
   readonly storage: DurableObjectStorage;
   readonly backendName?: string;
   readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly schedulerConfig?: {
+    readonly retentionMs?: number;
+    readonly maxHistoryRecords?: number;
+    readonly unitName?: string;
+  };
+  readonly subagentConfig?: {
+    readonly maxDelegationDepth?: number;
+    readonly retentionMs?: number;
+    readonly maxHistoryRecords?: number;
+    readonly unitName?: string;
+  };
   readonly turns?: DshDurableObjectTurnsConfig;
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
@@ -183,6 +194,11 @@ export async function createDshDurableObjectRuntime(
           }
           await options.onScheduledTaskDue?.(task);
         },
+        ...(options.schedulerConfig?.retentionMs !== undefined ? { retentionMs: options.schedulerConfig.retentionMs } : {}),
+        ...(options.schedulerConfig?.maxHistoryRecords !== undefined
+          ? { maxHistoryRecords: options.schedulerConfig.maxHistoryRecords }
+          : {}),
+        ...(options.schedulerConfig?.unitName !== undefined ? { unitName: options.schedulerConfig.unitName } : {}),
         ...(options.observer !== undefined ? { observer: options.observer } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
       });
@@ -193,6 +209,15 @@ export async function createDshDurableObjectRuntime(
         durableHarness,
         sessionPersistence,
         scheduler,
+        keepAlive: work => options.state.waitUntil(work),
+        ...(options.subagentConfig?.maxDelegationDepth !== undefined
+          ? { maxDelegationDepth: options.subagentConfig.maxDelegationDepth }
+          : {}),
+        ...(options.subagentConfig?.retentionMs !== undefined ? { retentionMs: options.subagentConfig.retentionMs } : {}),
+        ...(options.subagentConfig?.maxHistoryRecords !== undefined
+          ? { maxHistoryRecords: options.subagentConfig.maxHistoryRecords }
+          : {}),
+        ...(options.subagentConfig?.unitName !== undefined ? { unitName: options.subagentConfig.unitName } : {}),
         ...(options.turns !== undefined
           ? {
               runChild: async record => {

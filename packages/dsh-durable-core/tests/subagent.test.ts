@@ -153,13 +153,18 @@ test('DurableSubagentCoordinator enforces delegationDepth limit and drives autoR
 
   const scheduler = createDurableTaskScheduler({ backend });
   await scheduler.open();
+  const keptAlive: Promise<unknown>[] = [];
   const subagents = createDurableSubagentCoordinator({
     backend,
     durableHarness: harness,
     sessionPersistence: sp,
     scheduler,
+    keepAlive: work => keptAlive.push(work),
     maxDelegationDepth: 2,
     runChild: async record => {
+      if (record.subagentKey === 'd1-fail') {
+        throw new Error('child boom');
+      }
       return { answer: `Completed child ${record.subagentKey}: ${record.prompt}` };
     },
   });
@@ -172,9 +177,22 @@ test('DurableSubagentCoordinator enforces delegationDepth limit and drives autoR
     autoRun: true,
   });
   assert.equal(depth1.autoStarted, true);
+  assert.equal(keptAlive.length, 1);
+  await keptAlive[0];
   const completed = await subagents.run(depth1.record.id);
   assert.equal(completed.status, 'completed');
   assert.equal(scheduler.getTask(depth1.waitTaskId!)?.status, 'resolved');
+
+  const failChild = await subagents.spawn({
+    parentSessionId: parentId,
+    subagentKey: 'd1-fail',
+    prompt: 'Level 1 fail',
+    autoRun: true,
+  });
+  assert.equal(keptAlive.length, 2);
+  // keepAlive promise must resolve cleanly even when runChild throws (no unhandled rejection).
+  await keptAlive[1];
+  assert.equal(subagents.get(failChild.record.id)?.status, 'failed');
 
   const depth2 = await subagents.spawn({
     parentSessionId: depth1.record.childSessionId,

@@ -46,6 +46,17 @@ export interface NodeDurableRuntimeOptions {
   readonly filename?: string;
   readonly backendName?: string;
   readonly policyConfig?: Partial<DurablePolicyConfig>;
+  readonly schedulerConfig?: {
+    readonly retentionMs?: number;
+    readonly maxHistoryRecords?: number;
+    readonly unitName?: string;
+  };
+  readonly subagentConfig?: {
+    readonly maxDelegationDepth?: number;
+    readonly retentionMs?: number;
+    readonly maxHistoryRecords?: number;
+    readonly unitName?: string;
+  };
   readonly turns?: NodeDurableTurnsConfig;
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
@@ -189,6 +200,11 @@ export async function createNodeDurableRuntime(
         }
         await options.onScheduledTaskDue?.(task);
       },
+      ...(options.schedulerConfig?.retentionMs !== undefined ? { retentionMs: options.schedulerConfig.retentionMs } : {}),
+      ...(options.schedulerConfig?.maxHistoryRecords !== undefined
+        ? { maxHistoryRecords: options.schedulerConfig.maxHistoryRecords }
+        : {}),
+      ...(options.schedulerConfig?.unitName !== undefined ? { unitName: options.schedulerConfig.unitName } : {}),
       ...(options.observer !== undefined ? { observer: options.observer } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -200,6 +216,14 @@ export async function createNodeDurableRuntime(
       durableHarness,
       sessionPersistence,
       scheduler,
+      ...(options.subagentConfig?.maxDelegationDepth !== undefined
+        ? { maxDelegationDepth: options.subagentConfig.maxDelegationDepth }
+        : {}),
+      ...(options.subagentConfig?.retentionMs !== undefined ? { retentionMs: options.subagentConfig.retentionMs } : {}),
+      ...(options.subagentConfig?.maxHistoryRecords !== undefined
+        ? { maxHistoryRecords: options.subagentConfig.maxHistoryRecords }
+        : {}),
+      ...(options.subagentConfig?.unitName !== undefined ? { unitName: options.subagentConfig.unitName } : {}),
       ...(options.turns !== undefined
         ? {
             runChild: async record => {
