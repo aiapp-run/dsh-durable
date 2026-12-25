@@ -437,6 +437,117 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   await syncCtx.fiber.dispose();
   syncSql.close();
 
+  // 10. Declarative secondary indexes: queryByIndex (tx & store), index updates, delete, fork, purge, and control-plane query
+  const IndexedTodo = defineDurableEntity<{ readonly title: string; readonly status: 'open' | 'done'; readonly tags: readonly string[] }>({
+    type: 'plugin:app/indexed-todo',
+    version: 1,
+    scope: 'session',
+    parse(raw) {
+      if (typeof raw !== 'object' || raw === null) throw new Error('bad todo');
+      const r = raw as { title: string; status: 'open' | 'done'; tags: readonly string[] };
+      return r;
+    },
+    indexes: {
+      status: v => v.status,
+      tag: v => v.tags,
+    },
+  });
+  const IndexedGlobal = defineDurableEntity<{ readonly active: boolean }>({
+    type: 'plugin:app/indexed-global',
+    version: 1,
+    scope: 'global',
+    parse: raw => raw as { active: boolean },
+    indexes: { active: v => v.active },
+  });
+  entityStore.register(IndexedTodo);
+  entityStore.register(IndexedGlobal);
+
+  const idxSid = SessionId('idx-s1');
+  await (await sessionPersistence.create({ version: SESSION_FORMAT_VERSION, id: idxSid, createdAt: 900, isSeeded: false })).close();
+  await entityStore.commit({ sessionId: idxSid }, tx => {
+    tx.put(IndexedTodo, 'i1', { title: 'A', status: 'open', tags: ['urgent', 'backend'] });
+    tx.put(IndexedTodo, 'i2', { title: 'B', status: 'done', tags: ['backend'] });
+    const openInTx = tx.queryByIndex(IndexedTodo, 'status', 'open');
+    assert.deepEqual(openInTx.map(e => e.entityId), ['i1']);
+  });
+  assert.deepEqual(
+    entityStore.queryByIndex(IndexedTodo, 'tag', 'backend', { sessionId: idxSid }).map(e => e.entityId).sort(),
+    ['i1', 'i2'],
+  );
+
+  // Updating entity removes stale index value & inserts new one
+  await entityStore.commit({ sessionId: idxSid }, tx => {
+    tx.put(IndexedTodo, 'i1', { title: 'A', status: 'done', tags: ['backend'] });
+  });
+  assert.equal(entityStore.queryByIndex(IndexedTodo, 'status', 'open', { sessionId: idxSid }).length, 0);
+  assert.equal(entityStore.queryByIndex(IndexedTodo, 'status', 'done', { sessionId: idxSid }).length, 2);
+
+  // Fork builds indexes on child session
+  const idxFork = SessionId('idx-s1-fork');
+  const forkedIdx = await harness.forkSession({ sourceSessionId: idxSid, newSessionId: idxFork, origin: 'side' });
+  await forkedIdx.handle.close();
+  assert.equal(entityStore.queryByIndex(IndexedTodo, 'status', 'done', { sessionId: idxFork }).length, 2);
+
+  // Control-plane ?index=...&value=... on session & global scopes + 400 on partial query
+  const cpIdxRes = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: `/sessions/${idxSid}/entities/plugin:app%2Findexed-todo`,
+      query: { index: 'status', value: 'done' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(cpIdxRes.status, 200);
+  assert.equal((cpIdxRes.body as { entities: unknown[] }).entities.length, 2);
+
+  const cpHalfIdxRes = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: `/sessions/${idxSid}/entities/plugin:app%2Findexed-todo`,
+      query: { index: 'status' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(cpHalfIdxRes.status, 400);
+
+  await entityStore.commit({ tenantId: 'idx-tenant' }, tx => {
+    tx.put(IndexedGlobal, 'g-idx-1', { active: true });
+  });
+  const cpGlobalIdx = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: '/entities/plugin:app%2Findexed-global',
+      query: { index: 'active', value: 'true' },
+      auth: { tenantId: 'idx-tenant' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(cpGlobalIdx.status, 200);
+  assert.equal((cpGlobalIdx.body as { entities: Array<{ entityId: string }> }).entities[0]!.entityId, 'g-idx-1');
+
+  // Unknown index fails closed; >64 index values fail closed; delete/purge removes index rows
+  assert.throws(() => entityStore.queryByIndex(IndexedTodo, 'unknown', 'x', { sessionId: idxSid }), EntityValidationError);
+  await assert.rejects(
+    () =>
+      entityStore.commit({ sessionId: idxSid }, tx => {
+        tx.put(IndexedTodo, 'too-many', {
+          title: 'Too many tags',
+          status: 'open',
+          tags: Array.from({ length: 65 }, (_, i) => `t-${i}`),
+        });
+      }),
+    EntityValidationError,
+  );
+  await entityStore.commit({ sessionId: idxSid }, tx => {
+    tx.delete(IndexedTodo, 'i1');
+  });
+  assert.equal(entityStore.queryByIndex(IndexedTodo, 'status', 'done', { sessionId: idxSid }).length, 1);
+  await entityStore.purgeSession(idxSid);
+  assert.equal(entityStore.queryByIndex(IndexedTodo, 'status', 'done', { sessionId: idxSid }).length, 0);
+
   await rollbackRunner.close();
   await approvals.close();
   await policy.close();

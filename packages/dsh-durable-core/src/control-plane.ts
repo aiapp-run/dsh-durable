@@ -106,9 +106,10 @@ export interface ControlPlaneDeps {
   > & {
     purgeSession?: DurableTurnRunner['purgeSession'];
   };
-  readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
-    purgeSession?: DurableTaskScheduler['purgeSession'];
-  };
+  readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> &
+    Partial<Pick<DurableTaskScheduler, 'scheduleInterval' | 'scheduleCron' | 'cancelTask' | 'getTask'>> & {
+      purgeSession?: DurableTaskScheduler['purgeSession'];
+    };
   readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
     purgeSession?: DurableSubagentCoordinator['purgeSession'];
   };
@@ -344,8 +345,23 @@ export async function dispatchControlPlaneRequest(
         if (rawLimit !== undefined && limit === undefined) {
           return { status: 400, body: { error: 'invalid_limit' } };
         }
+        const rawIndex = req.query['index'];
+        const rawValue = req.query['value'];
+        if ((rawIndex !== undefined) !== (rawValue !== undefined)) {
+          return { status: 400, body: { error: 'invalid_index_query' } };
+        }
         try {
-          const list = entities.listRaw({ scope: 'session', sessionId, entityType, limit });
+          const list =
+            rawIndex !== undefined && rawValue !== undefined
+              ? entities.queryByIndexRaw({
+                  scope: 'session',
+                  sessionId,
+                  entityType,
+                  indexName: rawIndex,
+                  indexValue: rawValue,
+                  limit,
+                })
+              : entities.listRaw({ scope: 'session', sessionId, entityType, limit });
           return { status: 200, body: { entities: list } };
         } catch (error) {
           if (error instanceof EntityValidationError || error instanceof RangeError) {
@@ -704,6 +720,96 @@ export async function dispatchControlPlaneRequest(
       return { status: 200, body: { tasks: scheduler.listTasks(sessionId) } };
     }
 
+    if (segments.length === 3 && segments[2] === 'schedules') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (scheduler === undefined) return { status: 501, body: { error: 'scheduler_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const kind = Reflect.get(body.value, 'kind');
+      const keyRaw = Reflect.get(body.value, 'key');
+      const maxRunsRaw = Reflect.get(body.value, 'maxRuns');
+      const payloadRaw = Reflect.get(body.value, 'payload');
+      if (keyRaw !== undefined && typeof keyRaw !== 'string') {
+        return { status: 400, body: { error: 'invalid_schedule_key' } };
+      }
+      if (maxRunsRaw !== undefined && (typeof maxRunsRaw !== 'number' || !Number.isSafeInteger(maxRunsRaw) || maxRunsRaw < 1)) {
+        return { status: 400, body: { error: 'invalid_max_runs' } };
+      }
+      try {
+        if (kind === 'interval') {
+          if (scheduler.scheduleInterval === undefined) {
+            return { status: 501, body: { error: 'interval_schedule_unavailable' } };
+          }
+          const intervalMsRaw = Reflect.get(body.value, 'intervalMs');
+          const startAtRaw = Reflect.get(body.value, 'startAt');
+          const catchUpRaw = Reflect.get(body.value, 'catchUpPolicy');
+          if (typeof intervalMsRaw !== 'number' || !Number.isSafeInteger(intervalMsRaw) || intervalMsRaw < 1) {
+            return { status: 400, body: { error: 'invalid_interval_ms' } };
+          }
+          if (startAtRaw !== undefined && (typeof startAtRaw !== 'number' || !Number.isSafeInteger(startAtRaw) || startAtRaw < 0)) {
+            return { status: 400, body: { error: 'invalid_start_at' } };
+          }
+          if (catchUpRaw !== undefined && catchUpRaw !== 'skip' && catchUpRaw !== 'single') {
+            return { status: 400, body: { error: 'invalid_catch_up_policy' } };
+          }
+          const task = await scheduler.scheduleInterval(sessionId, {
+            ...(keyRaw !== undefined ? { key: keyRaw } : {}),
+            intervalMs: intervalMsRaw,
+            ...(startAtRaw !== undefined ? { startAt: startAtRaw } : {}),
+            ...(maxRunsRaw !== undefined ? { maxRuns: maxRunsRaw } : {}),
+            ...(payloadRaw !== undefined ? { payload: payloadRaw } : {}),
+            ...(catchUpRaw !== undefined ? { catchUpPolicy: catchUpRaw } : {}),
+          });
+          return { status: 201, body: { task } };
+        }
+        if (kind === 'cron') {
+          if (scheduler.scheduleCron === undefined) {
+            return { status: 501, body: { error: 'cron_schedule_unavailable' } };
+          }
+          const cronRaw = Reflect.get(body.value, 'cron');
+          if (typeof cronRaw !== 'string' || cronRaw.trim().length === 0) {
+            return { status: 400, body: { error: 'invalid_cron' } };
+          }
+          const task = await scheduler.scheduleCron(sessionId, {
+            ...(keyRaw !== undefined ? { key: keyRaw } : {}),
+            cron: cronRaw,
+            ...(maxRunsRaw !== undefined ? { maxRuns: maxRunsRaw } : {}),
+            ...(payloadRaw !== undefined ? { payload: payloadRaw } : {}),
+          });
+          return { status: 201, body: { task } };
+        }
+        return { status: 400, body: { error: 'invalid_schedule_kind' } };
+      } catch (error) {
+        if (error instanceof TypeError || error instanceof RangeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 4 && segments[2] === 'schedules') {
+      if (method !== 'DELETE') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (scheduler === undefined || scheduler.cancelTask === undefined) {
+        return { status: 501, body: { error: 'scheduler_unavailable' } };
+      }
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const taskId = decodeRouteSegment(segments[3]!);
+      if (taskId === undefined) return { status: 400, body: { error: 'invalid_task_id' } };
+      const existing = scheduler.getTask?.(taskId);
+      if (existing === undefined || existing.sessionId !== sessionId) {
+        return { status: 404, body: { error: 'schedule_not_found' } };
+      }
+      const cancelled = await scheduler.cancelTask(taskId);
+      return { status: 200, body: { cancelled, taskId } };
+    }
+
     if (segments.length === 3 && segments[2] === 'introspect') {
       if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
       const snapshot = await sessionPersistence.stat(sessionId);
@@ -952,8 +1058,23 @@ export async function dispatchControlPlaneRequest(
       if (rawLimit !== undefined && limit === undefined) {
         return { status: 400, body: { error: 'invalid_limit' } };
       }
+      const rawIndex = req.query['index'];
+      const rawValue = req.query['value'];
+      if ((rawIndex !== undefined) !== (rawValue !== undefined)) {
+        return { status: 400, body: { error: 'invalid_index_query' } };
+      }
       try {
-        const list = entities.listRaw({ scope: 'global', tenantId, entityType, limit });
+        const list =
+          rawIndex !== undefined && rawValue !== undefined
+            ? entities.queryByIndexRaw({
+                scope: 'global',
+                tenantId,
+                entityType,
+                indexName: rawIndex,
+                indexValue: rawValue,
+                limit,
+              })
+            : entities.listRaw({ scope: 'global', tenantId, entityType, limit });
         return { status: 200, body: { entities: list } };
       } catch (error) {
         if (error instanceof EntityValidationError || error instanceof RangeError) {

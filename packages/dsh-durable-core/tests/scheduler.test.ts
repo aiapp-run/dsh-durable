@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SessionId } from '@deepseek-ai/dsh-session';
-import { createDurableTaskScheduler, type DurableScheduledTask } from '../src/scheduler.ts';
+import { Context } from '@deepseek-ai/cordis';
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session';
+import { dispatchControlPlaneRequest } from '../src/control-plane.ts';
+import {
+  computeNextCronTime,
+  createDurableTaskScheduler,
+  parseCronExpression,
+  type DurableScheduledTask,
+} from '../src/scheduler.ts';
+import { DurableSessionPersistence } from '../src/session-persistence.ts';
 import { DurableStorageBackend } from '../src/storage-backend.ts';
 import { createTestSqliteHandle } from './sqlite-test-handle.ts';
 
@@ -143,5 +151,170 @@ test('DurableTaskScheduler GC prunes terminal tasks by retentionMs and maxHistor
 
   await scheduler.close();
   await backend.close();
+  sql.close();
+});
+
+test('parseCronExpression and computeNextCronTime handle UTC schedules, leap years, POSIX dom/dow, and reject invalid input', () => {
+  const every5 = parseCronExpression('*/5 * * * *');
+  assert.deepEqual(every5.minutes, [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]);
+  assert.equal(every5.domWildcard, true);
+  assert.equal(every5.dowWildcard, true);
+
+  const base = Date.UTC(2026, 0, 1, 0, 1, 30); // 2026-01-01T00:01:30Z
+  assert.equal(computeNextCronTime(every5, base), Date.UTC(2026, 0, 1, 0, 5, 0));
+
+  // Weekday 7 normalizes to 0 (Sunday): 2026-01-04 is Sunday.
+  const sunday = parseCronExpression('30 9 * * 7');
+  assert.deepEqual(sunday.daysOfWeek, [0]);
+  assert.equal(computeNextCronTime(sunday, Date.UTC(2026, 0, 2, 10, 0, 0)), Date.UTC(2026, 0, 4, 9, 30, 0));
+
+  // POSIX union when both dom and dow are restricted: 15th OR Monday (2026-01-05 is Monday).
+  const domOrDow = computeNextCronTime('0 12 15 * 1', Date.UTC(2026, 0, 4, 0, 0, 0));
+  assert.equal(domOrDow, Date.UTC(2026, 0, 5, 12, 0, 0));
+
+  // Leap year Feb 29 advances cleanly to 2028-02-29.
+  const leap = computeNextCronTime('0 0 29 2 *', Date.UTC(2026, 0, 1, 0, 0, 0));
+  assert.equal(leap, Date.UTC(2028, 1, 29, 0, 0, 0));
+
+  assert.throws(() => parseCronExpression(''), RangeError);
+  assert.throws(() => parseCronExpression('* * * *'), RangeError);
+  assert.throws(() => parseCronExpression('60 * * * *'), RangeError);
+  assert.throws(() => parseCronExpression('10-5 * * * *'), RangeError);
+  assert.throws(() => parseCronExpression('*/0 * * * *'), RangeError);
+  assert.throws(() => computeNextCronTime('0 0 31 2 *', base), RangeError);
+});
+
+test('DurableTaskScheduler executes interval and cron recurring tasks across cold boot, enforces maxRuns/skip policy, and exposes control-plane schedules', async () => {
+  let fakeNow = Date.UTC(2026, 0, 1, 0, 0, 10);
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  const persistence = new DurableSessionPersistence(ctx, sql);
+  const harness = {
+    forkSession: async () => {
+      throw new Error('unused');
+    },
+    recoverSession: async () => {
+      throw new Error('unused');
+    },
+  };
+  const sidA = SessionId('rec-a');
+  const sidB = SessionId('rec-b');
+  await (await persistence.create({ version: SESSION_FORMAT_VERSION, id: sidA, createdAt: 1, isSeeded: false })).close();
+  await (await persistence.create({ version: SESSION_FORMAT_VERSION, id: sidB, createdAt: 2, isSeeded: false })).close();
+
+  const firedLog: Array<{ id: string; kind: string; runCount?: number }> = [];
+  const backend1 = new DurableStorageBackend(sql);
+  const sch1 = createDurableTaskScheduler({
+    backend: backend1,
+    now: () => fakeNow,
+    onTaskDue(task) {
+      firedLog.push({ id: task.id, kind: task.kind, runCount: task.runCount });
+    },
+  });
+  await sch1.open();
+
+  const intTask = await sch1.scheduleInterval(sidA, {
+    key: 'poll',
+    intervalMs: 1_000,
+    maxRuns: 2,
+    catchUpPolicy: 'skip',
+    payload: { job: 'sync' },
+  });
+  const intUpdated = await sch1.scheduleInterval(sidA, {
+    key: 'poll',
+    intervalMs: 1_000,
+    maxRuns: 2,
+    catchUpPolicy: 'skip',
+    payload: { job: 'sync-v2' },
+  });
+  assert.equal(intUpdated.id, intTask.id);
+
+  const cronTask = await sch1.scheduleCron(sidA, {
+    key: 'five-min',
+    cron: '*/5 * * * *',
+    payload: { report: true },
+  });
+  assert.equal(cronTask.wakeAt, Date.UTC(2026, 0, 1, 0, 5, 0));
+
+  await sch1.close();
+  await backend1.close();
+
+  // Cold boot #2: indexed-active loads both recurring tasks.
+  const backend2 = new DurableStorageBackend(sql);
+  const sch2 = createDurableTaskScheduler({
+    backend: backend2,
+    now: () => fakeNow,
+    onTaskDue(task) {
+      firedLog.push({ id: task.id, kind: task.kind, runCount: task.runCount });
+    },
+  });
+  await sch2.open();
+  assert.equal(sch2.getWorkingSetStats().coldBootMode, 'indexed-active');
+  assert.equal(sch2.getWorkingSetStats().coldBootLoadedRows, 2);
+
+  // Jump 50 seconds ahead (skip catch-up: fires once, schedules next at fakeNow + 1000).
+  fakeNow += 50_000;
+  const due1 = await sch2.processDueTasks();
+  assert.equal(due1.length, 1);
+  assert.equal(due1[0]!.id, intTask.id);
+  assert.equal(due1[0]!.status, 'pending');
+  assert.equal(due1[0]!.runCount, 1);
+  assert.equal(due1[0]!.wakeAt, fakeNow + 1_000);
+
+  // Second run hits maxRuns=2 -> transitions to resolved and evicts from active working set.
+  fakeNow += 1_000;
+  const due2 = await sch2.processDueTasks();
+  assert.equal(due2.length, 1);
+  assert.equal(due2[0]!.status, 'resolved');
+  assert.equal(due2[0]!.runCount, 2);
+  assert.equal(sch2.getWorkingSetStats().activeCount, 1); // Only cronTask remains active.
+
+  // Advance to 00:05:00 -> cronTask fires and advances to 00:10:00.
+  fakeNow = Date.UTC(2026, 0, 1, 0, 5, 0);
+  const dueCron = await sch2.processDueTasks();
+  assert.equal(dueCron.length, 1);
+  assert.equal(dueCron[0]!.id, cronTask.id);
+  assert.equal(dueCron[0]!.status, 'pending');
+  assert.equal(dueCron[0]!.wakeAt, Date.UTC(2026, 0, 1, 0, 10, 0));
+
+  // Control-plane POST/DELETE /sessions/:id/schedules + cross-session 404 isolation
+  const cpCreate = await dispatchControlPlaneRequest(
+    { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
+    {
+      method: 'POST',
+      pathname: `/sessions/${sidA}/schedules`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: { kind: 'interval', key: 'cp-job', intervalMs: 5000 } }),
+    },
+  );
+  assert.equal(cpCreate.status, 201);
+  const cpTaskId = (cpCreate.body as { task: { id: string } }).task.id;
+
+  const crossDelete = await dispatchControlPlaneRequest(
+    { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
+    {
+      method: 'DELETE',
+      pathname: `/sessions/${sidB}/schedules/${cpTaskId}`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(crossDelete.status, 404);
+
+  const okDelete = await dispatchControlPlaneRequest(
+    { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
+    {
+      method: 'DELETE',
+      pathname: `/sessions/${sidA}/schedules/${cpTaskId}`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(okDelete.status, 200);
+  assert.equal((okDelete.body as { cancelled: boolean }).cancelled, true);
+
+  await sch2.close();
+  await backend2.close();
+  await ctx.fiber.dispose();
   sql.close();
 });

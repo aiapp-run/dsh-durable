@@ -62,9 +62,9 @@ export type DurableTraceEvent =
   | {
       readonly kind: 'scheduler_wake';
       readonly taskId: string;
-      readonly taskKind: 'resume_turn' | 'sleep' | 'wait_for_event';
+      readonly taskKind: 'resume_turn' | 'sleep' | 'wait_for_event' | 'interval' | 'cron';
       readonly sessionId: SessionId;
-      readonly status: 'resolved' | 'timed_out';
+      readonly status: 'pending' | 'resolved' | 'timed_out';
       readonly time: number;
     }
   | {

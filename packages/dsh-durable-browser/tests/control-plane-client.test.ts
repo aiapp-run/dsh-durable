@@ -131,4 +131,44 @@ test('createDurableControlPlaneClient calls control-plane routes with bounded JS
   wsReconnect.close();
   assert.equal(reconnectUrls[0], 'wss://agent.example.test/sessions/s1/ws?afterSeq=3&afterEntitySeq=4&token=ws-tok');
   assert.equal(reconnectUrls[1], 'wss://agent.example.test/sessions/s1/ws?afterSeq=4&afterEntitySeq=5&token=ws-tok');
+
+  // Verify createSchedule, cancelSchedule, and listEntities/listGlobalEntities index query serialization
+  const sdkRequests: Array<{ url: string; method: string; body?: string }> = [];
+  const sdkClient = createDurableControlPlaneClient({
+    baseUrl: 'https://agent.example.test',
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sdkRequests.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      });
+      if (String(input).includes('/schedules/sched-1')) {
+        return new Response(JSON.stringify({ cancelled: true, taskId: 'sched-1' }), { status: 200 });
+      }
+      if (String(input).endsWith('/schedules')) {
+        return new Response(JSON.stringify({ task: { id: 'sched-1', kind: 'cron' } }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ entities: [] }), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const createdCron = await sdkClient.createSchedule('s1', { kind: 'cron', key: 'daily', cron: '0 9 * * *' });
+  assert.equal(createdCron.task['id'], 'sched-1');
+  const cancelledCron = await sdkClient.cancelSchedule('s1', 'sched-1');
+  assert.equal(cancelledCron.cancelled, true);
+  await sdkClient.listEntities('s1', 'plugin:app/todo', { index: 'status', value: 'open', limit: 10 });
+  await sdkClient.listGlobalEntities('plugin:app/cfg', { index: 'active', value: true });
+
+  assert.equal(sdkRequests[0]!.url, 'https://agent.example.test/sessions/s1/schedules');
+  assert.equal(sdkRequests[0]!.method, 'POST');
+  assert.equal(sdkRequests[1]!.url, 'https://agent.example.test/sessions/s1/schedules/sched-1');
+  assert.equal(sdkRequests[1]!.method, 'DELETE');
+  assert.equal(
+    sdkRequests[2]!.url,
+    'https://agent.example.test/sessions/s1/entities/plugin%3Aapp%2Ftodo?limit=10&index=status&value=open',
+  );
+  assert.equal(
+    sdkRequests[3]!.url,
+    'https://agent.example.test/entities/plugin%3Aapp%2Fcfg?index=active&value=true',
+  );
 });

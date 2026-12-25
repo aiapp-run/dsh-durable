@@ -11,14 +11,21 @@ import {
   SessionPersistenceNotFoundError,
 } from '@deepseek-ai/dsh-session-persistence';
 import type { DurableSqlHandle, DurableSqlValue } from './contracts.ts';
-import { STORAGE_PAYLOAD_BUDGET, parseSafeJson, scanPayloadBudget } from './payload-scan.ts';
+import { FORBIDDEN_PROTOTYPE_KEYS, STORAGE_PAYLOAD_BUDGET, parseSafeJson, scanPayloadBudget } from './payload-scan.ts';
 
 export type DurableEntityScope = 'session' | 'global';
 export type DurableEntityForkPolicy = 'copy' | 'empty' | 'shared';
+export type DurableEntityIndexScalar = string | number | boolean;
+export type DurableEntityIndexExtractor<T> = (
+  value: T,
+) => DurableEntityIndexScalar | null | undefined | readonly DurableEntityIndexScalar[];
 
 const ENTITY_TYPE_RE = /^(?:plugin:)?[a-z0-9][a-z0-9._:/-]{0,127}$/;
+const INDEX_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const PLUGIN_RECORD_TYPE_RE = /^plugin:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/;
 const ENTITY_ID_MAX_CHARS = 256;
+const INDEX_VALUE_MAX_CHARS = 512;
+const INDEX_VALUES_PER_FIELD_CAP = 64;
 const utf8Encoder = new TextEncoder();
 
 export interface DurableEntityDefinition<T> {
@@ -28,6 +35,7 @@ export interface DurableEntityDefinition<T> {
   readonly forkPolicy?: DurableEntityForkPolicy;
   readonly parse: (raw: unknown) => T;
   readonly migrate?: (fromVersion: number, raw: unknown) => T;
+  readonly indexes?: Readonly<Record<string, DurableEntityIndexExtractor<T>>>;
 }
 
 export interface DurableEntityRecord<T = unknown> {
@@ -88,6 +96,12 @@ export class EntityValidationError extends Error {
 export interface DurableEntityTx {
   get<T>(def: DurableEntityDefinition<T>, entityId: string): DurableEntityRecord<T> | undefined;
   list<T>(def: DurableEntityDefinition<T>, options?: { readonly limit?: number }): readonly DurableEntityRecord<T>[];
+  queryByIndex<T>(
+    def: DurableEntityDefinition<T>,
+    indexName: string,
+    indexValue: DurableEntityIndexScalar,
+    options?: { readonly limit?: number },
+  ): readonly DurableEntityRecord<T>[];
   put<T>(
     def: DurableEntityDefinition<T>,
     entityId: string,
@@ -149,6 +163,21 @@ export interface DurableEntityStore {
     def: DurableEntityDefinition<T>,
     options?: { readonly sessionId?: SessionId; readonly tenantId?: string; readonly limit?: number },
   ): readonly DurableEntityRecord<T>[];
+  queryByIndex<T>(
+    def: DurableEntityDefinition<T>,
+    indexName: string,
+    indexValue: DurableEntityIndexScalar,
+    options?: { readonly sessionId?: SessionId; readonly tenantId?: string; readonly limit?: number },
+  ): readonly DurableEntityRecord<T>[];
+  queryByIndexRaw(input: {
+    readonly scope: DurableEntityScope;
+    readonly sessionId?: SessionId;
+    readonly tenantId?: string;
+    readonly entityType: string;
+    readonly indexName: string;
+    readonly indexValue: DurableEntityIndexScalar;
+    readonly limit?: number;
+  }): readonly DurableEntityRecord<unknown>[];
   getRaw(input: {
     readonly scope: DurableEntityScope;
     readonly sessionId?: SessionId;
@@ -220,6 +249,31 @@ function validateEntityType(entityType: string): void {
   if (!ENTITY_TYPE_RE.test(entityType)) {
     throw new EntityValidationError(`Invalid entity type "${entityType}"`);
   }
+}
+
+function validateIndexName(indexName: string): void {
+  if (!INDEX_NAME_RE.test(indexName) || FORBIDDEN_PROTOTYPE_KEYS.has(indexName)) {
+    throw new EntityValidationError(`Invalid entity index name "${indexName}"`);
+  }
+}
+
+function encodeIndexScalar(value: DurableEntityIndexScalar): string {
+  if (typeof value === 'string') {
+    if (value.length > INDEX_VALUE_MAX_CHARS || value.includes('\0')) {
+      throw new EntityValidationError('Indexed string value exceeds max length or contains NUL byte');
+    }
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new EntityValidationError('Indexed number value must be finite');
+    }
+    return String(value);
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false';
+  }
+  throw new EntityValidationError(`Unsupported indexed scalar type "${typeof value}"`);
 }
 
 function validateEntityId(entityId: string): void {
@@ -309,6 +363,18 @@ export function defineDurableEntity<T>(spec: DurableEntityDefinition<T>): Durabl
   if (spec.scope !== 'session' && spec.scope !== 'global') {
     throw new TypeError(`Invalid entity scope "${String(spec.scope)}"`);
   }
+  let validatedIndexes: Readonly<Record<string, DurableEntityIndexExtractor<T>>> | undefined;
+  if (spec.indexes !== undefined) {
+    const clean: Record<string, DurableEntityIndexExtractor<T>> = Object.create(null);
+    for (const [name, fn] of Object.entries(spec.indexes)) {
+      validateIndexName(name);
+      if (typeof fn !== 'function') {
+        throw new EntityValidationError(`Index extractor "${name}" must be a function`);
+      }
+      clean[name] = fn;
+    }
+    validatedIndexes = clean;
+  }
   return {
     type: spec.type,
     version: spec.version,
@@ -316,6 +382,7 @@ export function defineDurableEntity<T>(spec: DurableEntityDefinition<T>): Durabl
     forkPolicy: spec.forkPolicy ?? (spec.scope === 'global' ? 'shared' : 'copy'),
     parse: spec.parse,
     ...(spec.migrate !== undefined ? { migrate: spec.migrate } : {}),
+    ...(validatedIndexes !== undefined ? { indexes: validatedIndexes } : {}),
   };
 }
 
@@ -383,6 +450,21 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   storage.sql.exec(
     `CREATE INDEX IF NOT EXISTS idx_dsh_durable_entity_changelog_scope_seq
       ON dsh_durable_entity_changelog (scope_key, entity_seq ASC)`,
+  );
+  storage.sql.exec(
+    `CREATE TABLE IF NOT EXISTS dsh_durable_entity_indexes (
+      scope_key TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      index_name TEXT NOT NULL,
+      index_value TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_key, entity_type, index_name, index_value, entity_id)
+    )`,
+  );
+  storage.sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_dsh_durable_entity_indexes_lookup
+      ON dsh_durable_entity_indexes (scope_key, entity_type, index_name, index_value, updated_at DESC)`,
   );
 
   const getMetaSeq = (key: string): number => {
@@ -569,6 +651,92 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     return rows.map(row => decodeEntityRow(row, def, scope, scope === 'session' ? sessionId : undefined));
   };
 
+  const syncEntityIndexes = <T>(
+    scopeKey: string,
+    entityType: string,
+    entityId: string,
+    def: DurableEntityDefinition<T> | undefined,
+    value: T,
+    updatedAt: number,
+  ): void => {
+    storage.sql.exec(
+      'DELETE FROM dsh_durable_entity_indexes WHERE scope_key = ? AND entity_type = ? AND entity_id = ?',
+      scopeKey,
+      entityType,
+      entityId,
+    );
+    if (def?.indexes === undefined) return;
+    for (const [indexName, extract] of Object.entries(def.indexes)) {
+      validateIndexName(indexName);
+      const rawExtracted = extract(value);
+      if (rawExtracted === null || rawExtracted === undefined) continue;
+      const items = Array.isArray(rawExtracted) ? rawExtracted : [rawExtracted];
+      const encodedValues = new Set<string>();
+      for (const item of items) {
+        if (item === null || item === undefined) continue;
+        encodedValues.add(encodeIndexScalar(item));
+        if (encodedValues.size > INDEX_VALUES_PER_FIELD_CAP) {
+          throw new EntityValidationError(
+            `Entity "${entityType}:${entityId}" index "${indexName}" exceeded cap of ${INDEX_VALUES_PER_FIELD_CAP} distinct values`,
+          );
+        }
+      }
+      for (const indexValue of encodedValues) {
+        storage.sql.exec(
+          `INSERT INTO dsh_durable_entity_indexes (scope_key, entity_type, index_name, index_value, entity_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_key, entity_type, index_name, index_value, entity_id) DO UPDATE SET updated_at = excluded.updated_at`,
+          scopeKey,
+          entityType,
+          indexName,
+          indexValue,
+          entityId,
+          updatedAt,
+        );
+      }
+    }
+  };
+
+  const queryByIndexSync = <T>(
+    scope: DurableEntityScope,
+    sessionId: SessionId | undefined,
+    tenantId: string | undefined,
+    entityType: string,
+    indexName: string,
+    indexValue: DurableEntityIndexScalar,
+    def: DurableEntityDefinition<T> | undefined,
+    limit = 200,
+  ): readonly DurableEntityRecord<T>[] => {
+    validateEntityType(entityType);
+    validateIndexName(indexName);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) {
+      throw new RangeError(`limit must be an integer between 1 and 2000, got ${String(limit)}`);
+    }
+    if (def !== undefined && (def.indexes === undefined || !Object.prototype.hasOwnProperty.call(def.indexes, indexName))) {
+      throw new EntityValidationError(`Unknown index "${indexName}" for entity "${entityType}"`);
+    }
+    const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
+    const encodedVal = encodeIndexScalar(indexValue);
+    const rows = storage.sql
+      .exec<EntityRow>(
+        `SELECT e.* FROM dsh_durable_entity_indexes idx
+         JOIN dsh_durable_entities e
+           ON e.scope_key = idx.scope_key
+          AND e.entity_type = idx.entity_type
+          AND e.entity_id = idx.entity_id
+         WHERE idx.scope_key = ? AND idx.entity_type = ? AND idx.index_name = ? AND idx.index_value = ?
+         ORDER BY idx.updated_at DESC, idx.entity_id ASC
+         LIMIT ?`,
+        scopeKey,
+        entityType,
+        indexName,
+        encodedVal,
+        limit,
+      )
+      .toArray();
+    return rows.map(row => decodeEntityRow(row, def, scope, scope === 'session' ? sessionId : undefined));
+  };
+
   const putSync = <T>(
     scope: DurableEntityScope,
     sessionId: SessionId | undefined,
@@ -629,6 +797,8 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       createdAt,
       ts,
     );
+
+    syncEntityIndexes(scopeKey, entityType, entityId, def, validatedValue, ts);
 
     const entitySeq = allocateEntitySeq();
     recordChangelog({
@@ -702,6 +872,12 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     }
     storage.sql.exec(
       'DELETE FROM dsh_durable_entities WHERE scope_key = ? AND entity_type = ? AND entity_id = ?',
+      scopeKey,
+      entityType,
+      entityId,
+    );
+    storage.sql.exec(
+      'DELETE FROM dsh_durable_entity_indexes WHERE scope_key = ? AND entity_type = ? AND entity_id = ?',
       scopeKey,
       entityType,
       entityId,
@@ -811,6 +987,9 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         },
         list(def, listOptions) {
           return queryList(def.scope, sessionId, tenantId, def.type, def, listOptions?.limit);
+        },
+        queryByIndex(def, indexName, indexValue, queryOptions) {
+          return queryByIndexSync(def.scope, sessionId, tenantId, def.type, indexName, indexValue, def, queryOptions?.limit);
         },
         put(def, entityId, value, putOptions) {
           return putSync(
@@ -935,6 +1114,32 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     },
     list(def, listOptions) {
       return queryList(def.scope, listOptions?.sessionId, listOptions?.tenantId, def.type, def, listOptions?.limit);
+    },
+    queryByIndex(def, indexName, indexValue, queryOptions) {
+      return queryByIndexSync(
+        def.scope,
+        queryOptions?.sessionId,
+        queryOptions?.tenantId,
+        def.type,
+        indexName,
+        indexValue,
+        def,
+        queryOptions?.limit,
+      );
+    },
+    queryByIndexRaw(input) {
+      const def = registry.get(input.entityType);
+      assertRegisteredScope(def, input.scope, input.entityType);
+      return queryByIndexSync(
+        input.scope,
+        input.sessionId,
+        input.tenantId,
+        input.entityType,
+        input.indexName,
+        input.indexValue,
+        def,
+        input.limit,
+      );
     },
     getRaw(input) {
       const def = registry.get(input.entityType);
@@ -1071,6 +1276,10 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
             )
             .toArray();
           if (inserted.length === 0) continue;
+          if (def?.indexes !== undefined) {
+            const decoded = decodeEntityRow(row, def, 'session', newSessionId);
+            syncEntityIndexes(targetScope, row.entity_type, row.entity_id, def, decoded.value, ts);
+          }
           const entitySeq = allocateEntitySeq();
           recordChangelog({
             entitySeq,
@@ -1106,6 +1315,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         if (cnt > 0) {
           storage.sql.exec('DELETE FROM dsh_durable_entities WHERE scope_key = ?', scopeKey);
         }
+        storage.sql.exec('DELETE FROM dsh_durable_entity_indexes WHERE scope_key = ?', scopeKey);
         const changelogRow = storage.sql
           .exec<{ cnt: number }>(
             'SELECT COUNT(*) AS cnt FROM dsh_durable_entity_changelog WHERE scope_key = ?',

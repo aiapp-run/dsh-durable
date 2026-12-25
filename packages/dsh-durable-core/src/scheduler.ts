@@ -8,7 +8,7 @@ import { isIndexedDurableStorageBackend } from './storage-backend.ts';
 const TASKS_TABLE = 'tasks';
 const EVENT_KEY_MAX_CHARS = 256;
 
-export type DurableScheduledTaskKind = 'resume_turn' | 'sleep' | 'wait_for_event';
+export type DurableScheduledTaskKind = 'resume_turn' | 'sleep' | 'wait_for_event' | 'interval' | 'cron';
 
 export type DurableScheduledTaskStatus = 'pending' | 'resolved' | 'timed_out' | 'cancelled';
 
@@ -19,9 +19,26 @@ export interface DurableScheduledTask {
   readonly status: DurableScheduledTaskStatus;
   readonly wakeAt: number | null;
   readonly eventKey?: string;
+  readonly scheduleKey?: string;
+  readonly intervalMs?: number;
+  readonly cron?: string;
+  readonly runCount?: number;
+  readonly maxRuns?: number;
+  readonly lastRunAt?: number;
+  readonly catchUpPolicy?: 'skip' | 'single';
   readonly payload?: unknown;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export interface ParsedCronExpression {
+  readonly minutes: readonly number[];
+  readonly hours: readonly number[];
+  readonly daysOfMonth: readonly number[];
+  readonly months: readonly number[];
+  readonly daysOfWeek: readonly number[];
+  readonly domWildcard: boolean;
+  readonly dowWildcard: boolean;
 }
 
 export interface DurableTaskSchedulerOptions {
@@ -44,6 +61,26 @@ export interface DurableTaskScheduler {
     eventKey: string,
     options?: { readonly timeoutMs?: number },
   ): Promise<DurableScheduledTask>;
+  scheduleInterval(
+    sessionId: SessionId,
+    input: {
+      readonly key?: string;
+      readonly intervalMs: number;
+      readonly startAt?: number;
+      readonly maxRuns?: number;
+      readonly payload?: unknown;
+      readonly catchUpPolicy?: 'skip' | 'single';
+    },
+  ): Promise<DurableScheduledTask>;
+  scheduleCron(
+    sessionId: SessionId,
+    input: {
+      readonly key?: string;
+      readonly cron: string;
+      readonly maxRuns?: number;
+      readonly payload?: unknown;
+    },
+  ): Promise<DurableScheduledTask>;
   signalEvent(sessionId: SessionId, eventKey: string, payload?: unknown): Promise<readonly DurableScheduledTask[]>;
   cancelTask(taskId: string): Promise<boolean>;
   processDueTasks(): Promise<readonly DurableScheduledTask[]>;
@@ -65,11 +102,187 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isTaskKind(value: unknown): value is DurableScheduledTaskKind {
-  return value === 'resume_turn' || value === 'sleep' || value === 'wait_for_event';
+  return (
+    value === 'resume_turn' ||
+    value === 'sleep' ||
+    value === 'wait_for_event' ||
+    value === 'interval' ||
+    value === 'cron'
+  );
 }
 
 function isTaskStatus(value: unknown): value is DurableScheduledTaskStatus {
   return value === 'pending' || value === 'resolved' || value === 'timed_out' || value === 'cancelled';
+}
+
+function parseCronField(field: string, min: number, max: number, normalizeValue?: (n: number) => number): {
+  readonly values: readonly number[];
+  readonly isWildcard: boolean;
+} {
+  if (field === '*') {
+    const all: number[] = [];
+    for (let i = min; i <= max; i += 1) {
+      all.push(normalizeValue ? normalizeValue(i) : i);
+    }
+    return { values: [...new Set(all)].sort((a, b) => a - b), isWildcard: true };
+  }
+  const result = new Set<number>();
+  const parts = field.split(',');
+  for (const part of parts) {
+    if (part.length === 0) {
+      throw new RangeError(`Empty cron field segment in "${field}"`);
+    }
+    const slashParts = part.split('/');
+    if (slashParts.length > 2) {
+      throw new RangeError(`Invalid cron step syntax in "${part}"`);
+    }
+    const rangeExpr = slashParts[0]!;
+    let step = 1;
+    if (slashParts.length === 2) {
+      const stepRaw = slashParts[1]!;
+      if (!/^[0-9]+$/.test(stepRaw)) {
+        throw new RangeError(`Invalid cron step "${stepRaw}"`);
+      }
+      step = Number(stepRaw);
+      if (!Number.isSafeInteger(step) || step < 1) {
+        throw new RangeError(`Cron step must be >= 1, got "${stepRaw}"`);
+      }
+    }
+    let start: number;
+    let end: number;
+    if (rangeExpr === '*') {
+      start = min;
+      end = max;
+    } else if (rangeExpr.includes('-')) {
+      const dashParts = rangeExpr.split('-');
+      if (dashParts.length !== 2 || !/^[0-9]+$/.test(dashParts[0]!) || !/^[0-9]+$/.test(dashParts[1]!)) {
+        throw new RangeError(`Invalid cron range "${rangeExpr}"`);
+      }
+      start = Number(dashParts[0]!);
+      end = Number(dashParts[1]!);
+      if (start < min || end > max || start > end) {
+        throw new RangeError(`Cron range out of bounds [${min}, ${max}]: "${rangeExpr}"`);
+      }
+    } else {
+      if (!/^[0-9]+$/.test(rangeExpr)) {
+        throw new RangeError(`Invalid cron value "${rangeExpr}"`);
+      }
+      start = Number(rangeExpr);
+      if (start < min || start > max) {
+        throw new RangeError(`Cron value out of bounds [${min}, ${max}]: "${rangeExpr}"`);
+      }
+      end = slashParts.length === 2 ? max : start;
+    }
+    for (let v = start; v <= end; v += step) {
+      result.add(normalizeValue ? normalizeValue(v) : v);
+    }
+  }
+  return {
+    values: [...result].sort((a, b) => a - b),
+    isWildcard: false,
+  };
+}
+
+/** Parse a standard 5-field UTC cron expression (`minute hour dom month dow`). */
+export function parseCronExpression(expr: string): ParsedCronExpression {
+  if (typeof expr !== 'string') {
+    throw new RangeError('Cron expression must be a string');
+  }
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5 || fields[0] === '') {
+    throw new RangeError(`Cron expression must have exactly 5 fields, got "${expr}"`);
+  }
+  const minute = parseCronField(fields[0]!, 0, 59);
+  const hour = parseCronField(fields[1]!, 0, 23);
+  const dom = parseCronField(fields[2]!, 1, 31);
+  const month = parseCronField(fields[3]!, 1, 12);
+  const dow = parseCronField(fields[4]!, 0, 7, v => (v === 7 ? 0 : v));
+  return {
+    minutes: minute.values,
+    hours: hour.values,
+    daysOfMonth: dom.values,
+    months: month.values,
+    daysOfWeek: dow.values,
+    domWildcard: dom.isWildcard,
+    dowWildcard: dow.isWildcard,
+  };
+}
+
+/** Compute the next UTC timestamp in ms strictly after `afterMs` matching `cron`. */
+export function computeNextCronTime(cron: string | ParsedCronExpression, afterMs: number): number {
+  if (typeof afterMs !== 'number' || !Number.isFinite(afterMs) || afterMs < 0) {
+    throw new RangeError(`afterMs must be a non-negative finite number, got ${String(afterMs)}`);
+  }
+  const parsed = typeof cron === 'string' ? parseCronExpression(cron) : cron;
+  const monthSet = new Set(parsed.months);
+  const domSet = new Set(parsed.daysOfMonth);
+  const dowSet = new Set(parsed.daysOfWeek);
+
+  const startMs = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
+  const startDate = new Date(startMs);
+  const startYear = startDate.getUTCFullYear();
+  const maxYear = startYear + 5;
+
+  let year = startYear;
+  let month = startDate.getUTCMonth() + 1;
+  let day = startDate.getUTCDate();
+  let hourIdx = -1;
+  let minIdx = -1;
+  let isFirstDay = true;
+
+  while (year <= maxYear) {
+    if (!monthSet.has(month)) {
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      day = 1;
+      isFirstDay = false;
+      continue;
+    }
+
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day > daysInMonth) {
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      day = 1;
+      isFirstDay = false;
+      continue;
+    }
+
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    const domMatch = domSet.has(day);
+    const dowMatch = dowSet.has(dow);
+    const dayMatches =
+      !parsed.domWildcard && !parsed.dowWildcard ? domMatch || dowMatch : domMatch && dowMatch;
+
+    if (!dayMatches) {
+      day += 1;
+      isFirstDay = false;
+      continue;
+    }
+
+    const minHour = isFirstDay ? startDate.getUTCHours() : 0;
+    const minMinute = isFirstDay ? startDate.getUTCMinutes() : 0;
+    for (hourIdx = 0; hourIdx < parsed.hours.length; hourIdx += 1) {
+      const h = parsed.hours[hourIdx]!;
+      if (h < minHour) continue;
+      for (minIdx = 0; minIdx < parsed.minutes.length; minIdx += 1) {
+        const m = parsed.minutes[minIdx]!;
+        if (h === minHour && m < minMinute) continue;
+        return Date.UTC(year, month - 1, day, h, m, 0, 0);
+      }
+    }
+
+    day += 1;
+    isFirstDay = false;
+  }
+
+  throw new RangeError('Cron expression produced no matching UTC time within 5 years');
 }
 
 function parseStoredTask(raw: unknown): DurableScheduledTask | undefined {
@@ -97,7 +310,20 @@ function parseStoredTask(raw: unknown): DurableScheduledTask | undefined {
     return undefined;
   }
   const eventKey = Reflect.get(raw, 'eventKey');
+  const scheduleKey = Reflect.get(raw, 'scheduleKey');
+  const intervalMs = Reflect.get(raw, 'intervalMs');
+  const cron = Reflect.get(raw, 'cron');
+  const runCount = Reflect.get(raw, 'runCount');
+  const maxRuns = Reflect.get(raw, 'maxRuns');
+  const lastRunAt = Reflect.get(raw, 'lastRunAt');
+  const catchUpPolicy = Reflect.get(raw, 'catchUpPolicy');
   const payload = Reflect.get(raw, 'payload');
+  if (kind === 'interval' && (typeof intervalMs !== 'number' || !Number.isSafeInteger(intervalMs) || intervalMs < 1)) {
+    return undefined;
+  }
+  if (kind === 'cron' && (typeof cron !== 'string' || cron.length === 0)) {
+    return undefined;
+  }
   return {
     id,
     kind,
@@ -105,6 +331,13 @@ function parseStoredTask(raw: unknown): DurableScheduledTask | undefined {
     status,
     wakeAt,
     ...(typeof eventKey === 'string' && eventKey.length > 0 ? { eventKey } : {}),
+    ...(typeof scheduleKey === 'string' && scheduleKey.length > 0 ? { scheduleKey } : {}),
+    ...(typeof intervalMs === 'number' && Number.isSafeInteger(intervalMs) && intervalMs >= 1 ? { intervalMs } : {}),
+    ...(typeof cron === 'string' && cron.length > 0 ? { cron } : {}),
+    ...(typeof runCount === 'number' && Number.isSafeInteger(runCount) && runCount >= 0 ? { runCount } : {}),
+    ...(typeof maxRuns === 'number' && Number.isSafeInteger(maxRuns) && maxRuns >= 1 ? { maxRuns } : {}),
+    ...(typeof lastRunAt === 'number' && Number.isSafeInteger(lastRunAt) && lastRunAt >= 0 ? { lastRunAt } : {}),
+    ...(catchUpPolicy === 'skip' || catchUpPolicy === 'single' ? { catchUpPolicy } : {}),
     ...(payload !== undefined ? { payload } : {}),
     createdAt,
     updatedAt,
@@ -193,7 +426,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
 
   const notifyDue = async (fired: readonly DurableScheduledTask[]): Promise<void> => {
     for (const task of fired) {
-      if (task.status === 'resolved' || task.status === 'timed_out') {
+      if (task.status === 'pending' || task.status === 'resolved' || task.status === 'timed_out') {
         emitDurableTrace(options.observer, {
           kind: 'scheduler_wake',
           taskId: task.id,
@@ -397,6 +630,141 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       });
     },
 
+    scheduleInterval(
+      sessionId: SessionId,
+      input: {
+        readonly key?: string;
+        readonly intervalMs: number;
+        readonly startAt?: number;
+        readonly maxRuns?: number;
+        readonly payload?: unknown;
+        readonly catchUpPolicy?: 'skip' | 'single';
+      },
+    ): Promise<DurableScheduledTask> {
+      if (typeof input.intervalMs !== 'number' || !Number.isSafeInteger(input.intervalMs) || input.intervalMs < 1) {
+        throw new RangeError(`intervalMs must be a positive safe integer, got ${String(input.intervalMs)}`);
+      }
+      if (input.key !== undefined && (typeof input.key !== 'string' || input.key.length === 0 || input.key.length > EVENT_KEY_MAX_CHARS)) {
+        throw new TypeError(`schedule key must be a non-empty string of at most ${EVENT_KEY_MAX_CHARS} chars`);
+      }
+      if (input.maxRuns !== undefined && (typeof input.maxRuns !== 'number' || !Number.isSafeInteger(input.maxRuns) || input.maxRuns < 1)) {
+        throw new RangeError(`maxRuns must be a positive safe integer, got ${String(input.maxRuns)}`);
+      }
+      if (input.startAt !== undefined && (typeof input.startAt !== 'number' || !Number.isSafeInteger(input.startAt) || input.startAt < 0)) {
+        throw new RangeError(`startAt must be a non-negative safe integer, got ${String(input.startAt)}`);
+      }
+      if (input.catchUpPolicy !== undefined && input.catchUpPolicy !== 'skip' && input.catchUpPolicy !== 'single') {
+        throw new TypeError(`catchUpPolicy must be 'skip' or 'single'`);
+      }
+      return exclusive(async () => {
+        const kv = assertOpen();
+        const currentNow = now();
+        const wakeAt = input.startAt ?? currentNow + input.intervalMs;
+        if (input.key !== undefined) {
+          for (const existing of tasks.values()) {
+            if (existing.kind === 'interval' && existing.sessionId === sessionId && existing.scheduleKey === input.key && existing.status === 'pending') {
+              const updated: DurableScheduledTask = {
+                ...existing,
+                intervalMs: input.intervalMs,
+                wakeAt,
+                ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+                ...(input.payload !== undefined ? { payload: input.payload } : {}),
+                ...(input.catchUpPolicy !== undefined ? { catchUpPolicy: input.catchUpPolicy } : {}),
+                updatedAt: currentNow,
+              };
+              indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, true);
+              await kv.putRecord(TASKS_TABLE, updated.id, updated);
+              tasks.set(updated.id, updated);
+              await syncHostAlarm();
+              return updated;
+            }
+          }
+        }
+        const created: DurableScheduledTask = {
+          id: crypto.randomUUID(),
+          kind: 'interval',
+          sessionId,
+          status: 'pending',
+          wakeAt,
+          intervalMs: input.intervalMs,
+          runCount: 0,
+          catchUpPolicy: input.catchUpPolicy ?? 'skip',
+          ...(input.key !== undefined ? { scheduleKey: input.key } : {}),
+          ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+          ...(input.payload !== undefined ? { payload: input.payload } : {}),
+          createdAt: currentNow,
+          updatedAt: currentNow,
+        };
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, created.id, true);
+        await kv.putRecord(TASKS_TABLE, created.id, created);
+        tasks.set(created.id, created);
+        await syncHostAlarm();
+        return created;
+      });
+    },
+
+    scheduleCron(
+      sessionId: SessionId,
+      input: {
+        readonly key?: string;
+        readonly cron: string;
+        readonly maxRuns?: number;
+        readonly payload?: unknown;
+      },
+    ): Promise<DurableScheduledTask> {
+      const parsedCron = parseCronExpression(input.cron);
+      if (input.key !== undefined && (typeof input.key !== 'string' || input.key.length === 0 || input.key.length > EVENT_KEY_MAX_CHARS)) {
+        throw new TypeError(`schedule key must be a non-empty string of at most ${EVENT_KEY_MAX_CHARS} chars`);
+      }
+      if (input.maxRuns !== undefined && (typeof input.maxRuns !== 'number' || !Number.isSafeInteger(input.maxRuns) || input.maxRuns < 1)) {
+        throw new RangeError(`maxRuns must be a positive safe integer, got ${String(input.maxRuns)}`);
+      }
+      return exclusive(async () => {
+        const kv = assertOpen();
+        const currentNow = now();
+        const wakeAt = computeNextCronTime(parsedCron, currentNow);
+        const normalizedCron = input.cron.trim();
+        if (input.key !== undefined) {
+          for (const existing of tasks.values()) {
+            if (existing.kind === 'cron' && existing.sessionId === sessionId && existing.scheduleKey === input.key && existing.status === 'pending') {
+              const updated: DurableScheduledTask = {
+                ...existing,
+                cron: normalizedCron,
+                wakeAt,
+                ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+                ...(input.payload !== undefined ? { payload: input.payload } : {}),
+                updatedAt: currentNow,
+              };
+              indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, true);
+              await kv.putRecord(TASKS_TABLE, updated.id, updated);
+              tasks.set(updated.id, updated);
+              await syncHostAlarm();
+              return updated;
+            }
+          }
+        }
+        const created: DurableScheduledTask = {
+          id: crypto.randomUUID(),
+          kind: 'cron',
+          sessionId,
+          status: 'pending',
+          wakeAt,
+          cron: normalizedCron,
+          runCount: 0,
+          ...(input.key !== undefined ? { scheduleKey: input.key } : {}),
+          ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+          ...(input.payload !== undefined ? { payload: input.payload } : {}),
+          createdAt: currentNow,
+          updatedAt: currentNow,
+        };
+        indexedBackend?.setRecordActive(unitName, TASKS_TABLE, created.id, true);
+        await kv.putRecord(TASKS_TABLE, created.id, created);
+        tasks.set(created.id, created);
+        await syncHostAlarm();
+        return created;
+      });
+    },
+
     async signalEvent(sessionId: SessionId, eventKey: string, payload?: unknown): Promise<readonly DurableScheduledTask[]> {
       if (typeof eventKey !== 'string' || eventKey.length === 0 || eventKey.length > EVENT_KEY_MAX_CHARS) {
         throw new TypeError(`eventKey must be a non-empty string of at most ${EVENT_KEY_MAX_CHARS} chars`);
@@ -468,25 +836,68 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         const kv = assertOpen();
         const currentNow = now();
         const fired: DurableScheduledTask[] = [];
+        const terminalFiredIds = new Set<string>();
         let hasPendingAlarm = false;
-        for (const task of tasks.values()) {
+        for (const task of [...tasks.values()]) {
           if (task.status === 'pending' && task.wakeAt !== null) {
             if (task.wakeAt <= currentNow) {
-              const nextStatus: DurableScheduledTaskStatus =
-                task.kind === 'wait_for_event' ? 'timed_out' : 'resolved';
-              const updated: DurableScheduledTask = {
-                ...task,
-                status: nextStatus,
-                updatedAt: currentNow,
-              };
-              await kv.putRecord(TASKS_TABLE, updated.id, updated);
-              indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, false);
-              if (indexedBackend !== undefined) {
-                tasks.delete(updated.id);
+              if (task.kind === 'interval' || task.kind === 'cron') {
+                const nextRunCount = (task.runCount ?? 0) + 1;
+                if (task.maxRuns !== undefined && nextRunCount >= task.maxRuns) {
+                  const completed: DurableScheduledTask = {
+                    ...task,
+                    status: 'resolved',
+                    runCount: nextRunCount,
+                    lastRunAt: currentNow,
+                    updatedAt: currentNow,
+                  };
+                  await kv.putRecord(TASKS_TABLE, completed.id, completed);
+                  indexedBackend?.setRecordActive(unitName, TASKS_TABLE, completed.id, false);
+                  if (indexedBackend !== undefined) {
+                    tasks.delete(completed.id);
+                  } else {
+                    tasks.set(completed.id, completed);
+                  }
+                  fired.push(completed);
+                  terminalFiredIds.add(completed.id);
+                } else {
+                  const nextWakeAt =
+                    task.kind === 'interval'
+                      ? task.catchUpPolicy === 'single'
+                        ? Math.max(currentNow + 1, task.wakeAt + (task.intervalMs ?? 1))
+                        : currentNow + (task.intervalMs ?? 1)
+                      : computeNextCronTime(task.cron!, currentNow);
+                  const rescheduled: DurableScheduledTask = {
+                    ...task,
+                    status: 'pending',
+                    wakeAt: nextWakeAt,
+                    runCount: nextRunCount,
+                    lastRunAt: currentNow,
+                    updatedAt: currentNow,
+                  };
+                  await kv.putRecord(TASKS_TABLE, rescheduled.id, rescheduled);
+                  tasks.set(rescheduled.id, rescheduled);
+                  fired.push(rescheduled);
+                  hasPendingAlarm = true;
+                }
               } else {
-                tasks.set(updated.id, updated);
+                const nextStatus: DurableScheduledTaskStatus =
+                  task.kind === 'wait_for_event' ? 'timed_out' : 'resolved';
+                const updated: DurableScheduledTask = {
+                  ...task,
+                  status: nextStatus,
+                  updatedAt: currentNow,
+                };
+                await kv.putRecord(TASKS_TABLE, updated.id, updated);
+                indexedBackend?.setRecordActive(unitName, TASKS_TABLE, updated.id, false);
+                if (indexedBackend !== undefined) {
+                  tasks.delete(updated.id);
+                } else {
+                  tasks.set(updated.id, updated);
+                }
+                fired.push(updated);
+                terminalFiredIds.add(updated.id);
               }
-              fired.push(updated);
             } else {
               hasPendingAlarm = true;
             }
@@ -495,8 +906,8 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         if (fired.length > 0 || hasPendingAlarm) {
           await syncHostAlarm();
         }
-        if (fired.length > 0) {
-          await pruneHistoryLocked(kv, new Set(fired.map(t => t.id)));
+        if (terminalFiredIds.size > 0) {
+          await pruneHistoryLocked(kv, terminalFiredIds);
         }
         return fired;
       });

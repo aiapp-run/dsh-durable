@@ -82,7 +82,7 @@ export interface DurableControlPlaneClient {
   listEntities(
     sessionId: string,
     entityType: string,
-    query?: { readonly limit?: number },
+    query?: { readonly limit?: number; readonly index?: string; readonly value?: string | number | boolean },
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly entities: readonly Record<string, unknown>[] }>;
   getEntity(
@@ -111,7 +111,7 @@ export interface DurableControlPlaneClient {
   ): Promise<{ readonly deleted: boolean; readonly entityType: string; readonly entityId: string }>;
   listGlobalEntities(
     entityType: string,
-    query?: { readonly limit?: number },
+    query?: { readonly limit?: number; readonly index?: string; readonly value?: string | number | boolean },
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly entities: readonly Record<string, unknown>[] }>;
   getGlobalEntity(
@@ -198,6 +198,32 @@ export interface DurableControlPlaneClient {
     sessionId: string,
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly tasks: readonly Record<string, unknown>[] }>;
+  createSchedule(
+    sessionId: string,
+    input:
+      | {
+          readonly kind: 'interval';
+          readonly key?: string;
+          readonly intervalMs: number;
+          readonly startAt?: number;
+          readonly maxRuns?: number;
+          readonly payload?: unknown;
+          readonly catchUpPolicy?: 'skip' | 'single';
+        }
+      | {
+          readonly kind: 'cron';
+          readonly key?: string;
+          readonly cron: string;
+          readonly maxRuns?: number;
+          readonly payload?: unknown;
+        },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly task: Record<string, unknown> }>;
+  cancelSchedule(
+    sessionId: string,
+    taskId: string,
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly cancelled: boolean; readonly taskId: string }>;
   spawnSubagent(
     sessionId: string,
     input: {
@@ -381,6 +407,8 @@ export function createDurableControlPlaneClient(
     listEntities(sessionId, entityType, query, callOptions) {
       const params = new URLSearchParams();
       if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      if (query?.index !== undefined) params.set('index', query.index);
+      if (query?.value !== undefined) params.set('value', String(query.value));
       const qs = params.toString();
       return requestJson(
         'GET',
@@ -419,6 +447,8 @@ export function createDurableControlPlaneClient(
     listGlobalEntities(entityType, query, callOptions) {
       const params = new URLSearchParams();
       if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      if (query?.index !== undefined) params.set('index', query.index);
+      if (query?.value !== undefined) params.set('value', String(query.value));
       const qs = params.toString();
       return requestJson(
         'GET',
@@ -507,6 +537,12 @@ export function createDurableControlPlaneClient(
     },
     listTasks(sessionId, callOptions) {
       return requestJson('GET', `/sessions/${enc(sessionId)}/tasks`, undefined, callOptions);
+    },
+    createSchedule(sessionId, input, callOptions) {
+      return requestJson('POST', `/sessions/${enc(sessionId)}/schedules`, input, callOptions);
+    },
+    cancelSchedule(sessionId, taskId, callOptions) {
+      return requestJson('DELETE', `/sessions/${enc(sessionId)}/schedules/${enc(taskId)}`, undefined, callOptions);
     },
     spawnSubagent(sessionId, input, callOptions) {
       return requestJson('POST', `/sessions/${enc(sessionId)}/subagents`, input, callOptions);
