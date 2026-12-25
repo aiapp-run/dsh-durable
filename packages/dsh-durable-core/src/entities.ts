@@ -1300,6 +1300,18 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
           if (def?.indexes !== undefined) {
             const decoded = decodeEntityRow(row, def, 'session', newSessionId);
             syncEntityIndexes(targetScope, row.entity_type, row.entity_id, def, decoded.value, ts);
+          } else if (def === undefined) {
+            storage.sql.exec(
+              `INSERT OR IGNORE INTO dsh_durable_entity_indexes (scope_key, entity_type, index_name, index_value, entity_id, updated_at)
+               SELECT ?, entity_type, index_name, index_value, entity_id, ?
+               FROM dsh_durable_entity_indexes
+               WHERE scope_key = ? AND entity_type = ? AND entity_id = ?`,
+              targetScope,
+              ts,
+              sourceScope,
+              row.entity_type,
+              row.entity_id,
+            );
           }
           const entitySeq = allocateEntitySeq();
           recordChangelog({

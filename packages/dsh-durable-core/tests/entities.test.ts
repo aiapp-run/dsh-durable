@@ -579,3 +579,70 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   await policy.close();
   await backend.close();
 });
+
+test('forkSessionEntities preserves secondary indexes even when entity definition is unregistered', async () => {
+  const sql = createTestSqliteHandle();
+  const persistence = new DurableSessionPersistence(new Context(), sql);
+  const store = createDurableEntityStore({ storage: sql });
+
+  const UnregisteredIndexedTask = defineDurableEntity({
+    type: 'plugin:app/unregistered-indexed',
+    version: 1,
+    scope: 'session',
+    indexes: {
+      status: v => v.status,
+      tag: v => v.tags,
+    },
+    parse: (raw: unknown) => {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        throw new TypeError('Expected object');
+      }
+      const title = Reflect.get(raw, 'title');
+      const status = Reflect.get(raw, 'status');
+      const tags = Reflect.get(raw, 'tags');
+      if (typeof title !== 'string' || typeof status !== 'string' || !Array.isArray(tags)) {
+        throw new TypeError('Invalid shape');
+      }
+      return { title, status, tags: tags.filter((t): t is string => typeof t === 'string') };
+    },
+  });
+
+  const srcSession = SessionId('fork-src');
+  const dstSession = SessionId('fork-dst');
+  await (
+    await persistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: srcSession,
+      createdAt: 100,
+      isSeeded: false,
+    })
+  ).close();
+  await (
+    await persistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: dstSession,
+      createdAt: 100,
+      isSeeded: false,
+    })
+  ).close();
+
+  await store.commit({ sessionId: srcSession }, tx => {
+    tx.put(UnregisteredIndexedTask, 't-1', {
+      title: 'Carry over index',
+      status: 'open',
+      tags: ['urgent', 'ops'],
+    });
+  });
+
+  const copied = await store.forkSessionEntities(srcSession, dstSession);
+  assert.equal(copied, 1);
+
+  const byStatus = store.queryByIndex(UnregisteredIndexedTask, 'status', 'open', { sessionId: dstSession });
+  assert.equal(byStatus.length, 1);
+  assert.equal(byStatus[0]!.entityId, 't-1');
+  assert.equal(byStatus[0]!.value.title, 'Carry over index');
+
+  const byTag = store.queryByIndex(UnregisteredIndexedTask, 'tag', 'ops', { sessionId: dstSession });
+  assert.equal(byTag.length, 1);
+  assert.equal(byTag[0]!.entityId, 't-1');
+});
