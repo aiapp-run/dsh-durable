@@ -1173,22 +1173,26 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           },
         };
       }
-      const execResult = execOutcome;
+      const { applyEntities, ...cleanResult } = execOutcome;
       const toolEnd = now();
-      await options.policy.toolReplay.recordResult(call.callId, execResult);
-      const ev = buildToolResultEvent(seqRef.value++, toolEnd, current.turn, current.step, call.callId, execResult);
-      const applyEntities = execResult.applyEntities;
       if (applyEntities !== undefined && options.entityStore !== undefined) {
+        const evTemplate = buildToolResultEvent(seqRef.value, toolEnd, current.turn, current.step, call.callId, cleanResult);
         const committed = await options.entityStore.commit(
-          { sessionId, allowActiveWriteHandle: true },
+          { sessionId, allowActiveWriteHandle: true, emitSessionEvents: false },
           tx => {
             applyEntities(tx);
-            tx.appendSessionEvents([['tool/result', ev.data, { surfaceOp: 'append' }]]);
+            tx.appendSessionEvents([['tool/result', evTemplate.data, { surfaceOp: 'append' }]]);
           },
         );
-        const sessionEvents = committed.committedEvents.filter((e): e is SessionEvent => !e.type.startsWith('plugin:'));
-        options.durableHarness.events.publish(sessionId, sessionEvents);
+        const lastCommitted = committed.committedEvents[committed.committedEvents.length - 1];
+        if (lastCommitted !== undefined) {
+          seqRef.value = lastCommitted.seq + 1;
+        }
+        await options.policy.toolReplay.recordResult(call.callId, cleanResult);
+        options.durableHarness.events.publish(sessionId, committed.committedEvents as readonly SessionEvent[]);
       } else {
+        await options.policy.toolReplay.recordResult(call.callId, cleanResult);
+        const ev = buildToolResultEvent(seqRef.value++, toolEnd, current.turn, current.step, call.callId, cleanResult);
         await appendAndFlush(handle, [ev]);
       }
       emitDurableTrace(options.observer, {
@@ -1199,7 +1203,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         callId: call.callId,
         toolName: call.name,
         durationMs: Math.max(0, toolEnd - toolStart),
-        isError: execResult.isError,
+        isError: cleanResult.isError,
         source: 'executed',
         time: toolEnd,
       });

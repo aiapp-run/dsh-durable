@@ -931,6 +931,22 @@ const mainWorker :Workerd.Worker = (
   assert.deepEqual(forkedEnt.entity.value, { title: 'Workerd Entity', done: false });
   await tenantShardClientA.deleteSession('tenant-a:t1');
 
+  // Tenant-scoped global entities: visible within tenant-a, isolated from tenant-b
+  const globalSaved = await tenantShardClientA.putGlobalEntity('plugin:app/settings', 'profile', {
+    value: { theme: 'dark' },
+  });
+  assert.equal(globalSaved.entity.rev, 1);
+  const globalGot = await tenantShardClientA.getGlobalEntity('plugin:app/settings', 'profile');
+  assert.deepEqual(globalGot.entity.value, { theme: 'dark' });
+  const globalListed = await tenantShardClientA.listGlobalEntities('plugin:app/settings');
+  assert.equal(globalListed.entities.length, 1);
+  const crossTenantGlobalRes = await fetch(`${baseUrl}/tenant-routed/entities/plugin:app%2Fsettings/profile`, {
+    headers: { authorization: 'Bearer tenant-b-token' },
+  });
+  assert.equal(crossTenantGlobalRes.status, 404);
+  const globalDel = await tenantShardClientA.deleteGlobalEntity('plugin:app/settings', 'profile', { expectedRev: 1 });
+  assert.equal(globalDel.deleted, true);
+
   console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities).');
 } finally {
   if (child && !child.killed) {

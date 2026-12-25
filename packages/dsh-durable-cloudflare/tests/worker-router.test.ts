@@ -123,6 +123,33 @@ test('createDshDurableWorkerRouter supports tenant and workspace shardStrategy',
   assert.equal(t1.shard, 'tenant:tenant-a');
   assert.equal(t2.shard, 'tenant:tenant-a');
 
+  // tenant shardStrategy fails closed when neither tenantId nor defaultShardKey is present, or when tenantId is malformed
+  const strictTenantRouter = createDshDurableWorkerRouter({
+    shardStrategy: 'tenant',
+    namespace: {
+      idFromName: name => name,
+      get: () => ({
+        async fetch() {
+          return new Response('{}', { status: 200 });
+        },
+      }),
+    },
+    authorize(req) {
+      const token = req.headers.get('authorization');
+      if (token === 'Bearer no-tenant') return { ok: true };
+      if (token === 'Bearer bad-tenant') return { ok: true, tenantId: '../evil' };
+      return { ok: false, status: 401, error: 'unauthorized' };
+    },
+  });
+  assert.equal(
+    (await strictTenantRouter(new Request('https://example.com/sessions/s1', { headers: { authorization: 'Bearer no-tenant' } }))).status,
+    400,
+  );
+  assert.equal(
+    (await strictTenantRouter(new Request('https://example.com/entities/plugin:app%2Ftodo', { headers: { authorization: 'Bearer bad-tenant' } }))).status,
+    400,
+  );
+
   const wsRouter = mkRouter('workspace');
   assert.equal(
     (await wsRouter(new Request('https://example.com/sessions/tenant-a:s1', { headers: { authorization: 'Bearer token-a' } }))).status,

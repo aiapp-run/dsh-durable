@@ -352,10 +352,11 @@ export async function dispatchControlPlaneRequest(
               return { status: 400, body: { error: 'invalid_plugin_event' } };
             }
             const evType = Reflect.get(pluginEventRaw, 'type');
-            if (typeof evType !== 'string' || evType.length === 0) {
+            const evData = Reflect.get(pluginEventRaw, 'data');
+            if (typeof evType !== 'string' || evType.length === 0 || evData === undefined) {
               return { status: 400, body: { error: 'invalid_plugin_event' } };
             }
-            pluginEvent = { type: evType, data: Reflect.get(pluginEventRaw, 'data') };
+            pluginEvent = { type: evType, data: evData };
           }
           try {
             const saved = await entities.putRaw({
@@ -408,6 +409,9 @@ export async function dispatchControlPlaneRequest(
                 status: 409,
                 body: { error: 'revision_conflict', expectedRev: error.expectedRev, actualRev: error.actualRev },
               };
+            }
+            if (error instanceof SessionAlreadyOwnedError) {
+              return { status: 409, body: { error: 'session_busy' } };
             }
             if (error instanceof EntityValidationError || error instanceof RangeError) {
               return { status: 400, body: { error: error.message } };
@@ -865,6 +869,121 @@ export async function dispatchControlPlaneRequest(
         return { status, body: { error: error.message } };
       }
       throw error;
+    }
+  }
+
+  if (segments.length >= 2 && segments[0] === 'entities') {
+    if (entities === undefined) return { status: 501, body: { error: 'entities_unavailable' } };
+    if (hasAuthScope(req.auth) && req.auth?.tenantId === undefined) {
+      return { status: 403, body: { error: 'forbidden' } };
+    }
+    const tenantId = req.auth?.tenantId;
+    const entityType = decodeRouteSegment(segments[1]!);
+    if (entityType === undefined) return { status: 400, body: { error: 'invalid_entity_type' } };
+
+    if (segments.length === 2) {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      const rawLimit = req.query['limit'];
+      const limit = rawLimit !== undefined ? parseNonNegativeSafeIntParam(rawLimit, 0) : undefined;
+      if (rawLimit !== undefined && limit === undefined) {
+        return { status: 400, body: { error: 'invalid_limit' } };
+      }
+      try {
+        const list = entities.listRaw({ scope: 'global', tenantId, entityType, limit });
+        return { status: 200, body: { entities: list } };
+      } catch (error) {
+        if (error instanceof EntityValidationError || error instanceof RangeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 3) {
+      const entityId = decodeRouteSegment(segments[2]!);
+      if (entityId === undefined) return { status: 400, body: { error: 'invalid_entity_id' } };
+
+      if (method === 'GET') {
+        try {
+          const entity = entities.getRaw({ scope: 'global', tenantId, entityType, entityId });
+          if (entity === undefined) return { status: 404, body: { error: 'entity_not_found' } };
+          return { status: 200, body: { entity } };
+        } catch (error) {
+          if (error instanceof EntityValidationError) return { status: 400, body: { error: error.message } };
+          throw error;
+        }
+      }
+
+      if (method === 'PUT') {
+        const body = await req.readJsonBody();
+        if (!body.ok) return { status: body.status, body: { error: body.error } };
+        if (Reflect.get(body.value, 'pluginEvent') !== undefined) {
+          return { status: 400, body: { error: 'plugin_event_requires_session' } };
+        }
+        const value = Reflect.get(body.value, 'value');
+        if (value === undefined) return { status: 400, body: { error: 'missing_entity_value' } };
+        const expectedRevRaw = Reflect.get(body.value, 'expectedRev');
+        if (
+          expectedRevRaw !== undefined &&
+          (typeof expectedRevRaw !== 'number' || !Number.isSafeInteger(expectedRevRaw) || expectedRevRaw < 0)
+        ) {
+          return { status: 400, body: { error: 'invalid_expected_rev' } };
+        }
+        try {
+          const saved = await entities.putRaw({
+            scope: 'global',
+            tenantId,
+            entityType,
+            entityId,
+            value,
+            ...(expectedRevRaw !== undefined ? { expectedRev: expectedRevRaw } : {}),
+          });
+          return { status: 200, body: saved };
+        } catch (error) {
+          if (error instanceof EntityRevisionConflictError) {
+            return {
+              status: 409,
+              body: { error: 'revision_conflict', expectedRev: error.expectedRev, actualRev: error.actualRev },
+            };
+          }
+          if (error instanceof EntityValidationError || error instanceof RangeError) {
+            return { status: 400, body: { error: error.message } };
+          }
+          throw error;
+        }
+      }
+
+      if (method === 'DELETE') {
+        const expectedRevQuery = req.query['expectedRev'];
+        let expectedRev: number | undefined;
+        if (expectedRevQuery !== undefined) {
+          expectedRev = parseNonNegativeSafeIntParam(expectedRevQuery, 0);
+          if (expectedRev === undefined) return { status: 400, body: { error: 'invalid_expected_rev' } };
+        }
+        try {
+          const deleted = await entities.deleteRaw({
+            scope: 'global',
+            tenantId,
+            entityType,
+            entityId,
+            ...(expectedRev !== undefined ? { expectedRev } : {}),
+          });
+          if (!deleted) return { status: 404, body: { error: 'entity_not_found' } };
+          return { status: 200, body: { deleted: true, entityType, entityId } };
+        } catch (error) {
+          if (error instanceof EntityRevisionConflictError) {
+            return {
+              status: 409,
+              body: { error: 'revision_conflict', expectedRev: error.expectedRev, actualRev: error.actualRev },
+            };
+          }
+          if (error instanceof EntityValidationError || error instanceof RangeError) {
+            return { status: 400, body: { error: error.message } };
+          }
+          throw error;
+        }
+      }
+      return { status: 405, body: { error: 'method_not_allowed' } };
     }
   }
 

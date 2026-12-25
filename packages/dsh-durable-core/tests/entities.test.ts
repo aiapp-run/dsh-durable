@@ -6,9 +6,11 @@ import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence';
 import { openDurablePolicyRuntime } from '../src/durable-policy-plugin.ts';
 import {
   EntityRevisionConflictError,
+  EntityValidationError,
   createDurableEntityStore,
   defineDurableEntity,
 } from '../src/entities.ts';
+import { dispatchControlPlaneRequest } from '../src/control-plane.ts';
 import { createDurableHarness } from '../src/harness.ts';
 import { DurableSessionPersistence } from '../src/session-persistence.ts';
 import { DurableStorageBackend } from '../src/storage-backend.ts';
@@ -166,7 +168,14 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   assert.deepEqual(migrated?.value, { title: 'Legacy v1', done: false });
   assert.equal(migrated?.version, 2);
 
-  // 6. DurableTurnRunner tool applyEntities commits entity + tool/result atomically, and rolls back on throw
+  // 6. DurableTurnRunner tool applyEntities commits entity + plugin:* + tool/result atomically,
+  //    delivers each event exactly once, and does not poison toolReplay on rollback
+  const seenTurnEvents: Array<{ readonly seq: number; readonly type: string }> = [];
+  const unsubTurnEvents = harness.events.subscribeAll((_sessionId, evs) => {
+    for (const ev of evs) {
+      seenTurnEvents.push({ seq: ev.seq, type: ev.type });
+    }
+  });
   const turnRunner = createDurableTurnRunner({
     backend,
     sessionPersistence,
@@ -194,6 +203,7 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
           applyEntities(tx) {
             const cur = tx.get(TodoEntity, 't1')!;
             tx.put(TodoEntity, 't1', { ...cur.value, done: true }, { expectedRev: cur.rev });
+            tx.appendPluginEvent('plugin:app/todo-completed', { id: 't1', rev: cur.rev + 1 });
           },
         };
       },
@@ -201,9 +211,118 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   });
   await turnRunner.open();
   const out = await turnRunner.submitTurn({ sessionId: sid, requestId: 'req-ent-turn-1', prompt: 'finish todo' });
+  unsubTurnEvents();
   assert.equal(out.status, 'completed');
   assert.equal(entityStore.get(TodoEntity, 't1', sid)?.value.done, true);
   assert.equal(entityStore.get(TodoEntity, 't1', sid)?.rev, 2);
+  // Ensure contiguous seq delivery without duplicate tool/result or plugin:* events
+  const pluginEventsInStream = seenTurnEvents.filter(e => e.type === 'plugin:app/todo-completed');
+  const toolResultsInStream = seenTurnEvents.filter(e => e.type === 'tool/result');
+  assert.equal(pluginEventsInStream.length, 1);
+  assert.equal(toolResultsInStream.length, 1);
+  assert.equal(toolResultsInStream[0]!.seq, pluginEventsInStream[0]!.seq + 1);
+  await turnRunner.close();
+
+  // 6b. Rollback in applyEntities does NOT poison toolReplay and leaves entity + session untouched
+  const rollbackRunner = createDurableTurnRunner({
+    backend,
+    sessionPersistence,
+    durableHarness: harness,
+    policy,
+    approvals,
+    entityStore,
+    model: {
+      async generateStep() {
+        return {
+          text: 'Will fail entity CAS',
+          toolCalls: [{ callId: 'c-ent-rollback', name: 'fail_cas', arguments: '{}' }],
+        };
+      },
+    },
+    tools: {
+      async execute() {
+        return {
+          isError: false,
+          value: { ok: true },
+          content: [{ type: 'text', text: 'should rollback' }],
+          applyEntities(tx) {
+            tx.put(TodoEntity, 't1', { title: 'Bad', done: false }, { expectedRev: 999 });
+          },
+        };
+      },
+    },
+  });
+  await rollbackRunner.open();
+  await assert.rejects(
+    () =>
+      rollbackRunner.submitTurn({
+        sessionId: sid,
+        requestId: 'req-ent-turn-rollback',
+        prompt: 'trigger cas error',
+      }),
+    EntityRevisionConflictError,
+  );
+  const replayEvalAfterRollback = await policy.toolReplay.prepareExecution('c-ent-rollback', 'fail_cas');
+  assert.notEqual(replayEvalAfterRollback.action, 'replay');
+  assert.equal(entityStore.get(TodoEntity, 't1', sid)?.rev, 2);
+  await rollbackRunner.close();
+
+  // 6c. *Raw methods reject mismatched registered scope
+  assert.throws(() => entityStore.getRaw({ scope: 'global', entityType: 'plugin:app/todo', entityId: 't1' }), EntityValidationError);
+  assert.throws(() => entityStore.listRaw({ scope: 'global', entityType: 'plugin:app/todo' }), EntityValidationError);
+  await assert.rejects(
+    () => entityStore.deleteRaw({ scope: 'global', entityType: 'plugin:app/todo', entityId: 't1' }),
+    EntityValidationError,
+  );
+
+  // 6d. Control-plane: DELETE while write handle open -> 409 session_busy; global /entities/:type/:id tenant isolation
+  const busyHandle = await sessionPersistence.open(sid, 'write');
+  const busyDel = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'DELETE',
+      pathname: `/sessions/${sid}/entities/plugin:app%2Ftodo/t1`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(busyDel.status, 409);
+  assert.equal(Reflect.get(busyDel.body as object, 'error'), 'session_busy');
+  await busyHandle.close();
+
+  const putTenantA = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'PUT',
+      pathname: '/entities/plugin:app%2Fcounter/shared-key',
+      query: {},
+      auth: { tenantId: 'tenant-a' },
+      readJsonBody: async () => ({ ok: true, value: { value: 42 } }),
+    },
+  );
+  assert.equal(putTenantA.status, 200);
+  const getTenantB = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: '/entities/plugin:app%2Fcounter/shared-key',
+      query: {},
+      auth: { tenantId: 'tenant-b' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(getTenantB.status, 404);
+  const sessionOnlyAuthGlobal = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: '/entities/plugin:app%2Fcounter/shared-key',
+      query: {},
+      auth: { allowedSessionIds: [sid] },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(sessionOnlyAuthGlobal.status, 403);
 
   // 7. purgeSession removes session-scoped entities while keeping global entities intact
   const purged = await entityStore.purgeSession(sid);
@@ -211,7 +330,7 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   assert.equal(entityStore.get(TodoEntity, 't1', sid), undefined);
   assert.equal(entityStore.get(GlobalCounterEntity, 'g1')?.value, 1);
 
-  await turnRunner.close();
+  await rollbackRunner.close();
   await approvals.close();
   await policy.close();
   await backend.close();

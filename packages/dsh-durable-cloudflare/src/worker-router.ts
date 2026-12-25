@@ -143,18 +143,18 @@ function resolveShardKeyForRequest(
   if (custom !== undefined && custom.length > 0) {
     return { ok: true, shardKey: custom };
   }
+  if (input.auth?.tenantId !== undefined && !validateRouterSessionId(input.auth.tenantId)) {
+    return { ok: false, status: 400, error: 'invalid_tenant_id' };
+  }
   const strategy = options.shardStrategy ?? 'session';
   if (strategy === 'tenant') {
     if (input.auth?.tenantId !== undefined && input.auth.tenantId.length > 0) {
       return { ok: true, shardKey: `tenant:${input.auth.tenantId}` };
     }
-    if (input.sessionId !== undefined) {
-      return { ok: true, shardKey: `session:${input.sessionId}` };
-    }
     if (options.defaultShardKey !== undefined && options.defaultShardKey.length > 0) {
       return { ok: true, shardKey: options.defaultShardKey };
     }
-    return { ok: false, status: 400, error: 'shard_key_required' };
+    return { ok: false, status: 400, error: 'tenant_id_required' };
   }
   if (strategy === 'workspace') {
     const rawWorkspace = input.request.headers.get('x-dsh-workspace-id') ?? input.url.searchParams.get('workspaceId');

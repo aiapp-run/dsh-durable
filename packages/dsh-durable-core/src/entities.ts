@@ -103,7 +103,9 @@ export type DurableCommittedEvent = SessionEvent | (PluginRecord & { readonly ig
 
 export interface DurableEntityCommitInput {
   readonly sessionId?: SessionId;
+  readonly tenantId?: string;
   readonly allowActiveWriteHandle?: boolean;
+  readonly emitSessionEvents?: boolean;
 }
 
 export interface DurableEntityCommitResult<R> {
@@ -127,26 +129,34 @@ export interface DurableEntityStore {
     input: DurableEntityCommitInput,
     fn: (tx: DurableEntityTx) => R extends PromiseLike<unknown> ? never : R,
   ): Promise<DurableEntityCommitResult<R>>;
-  get<T>(def: DurableEntityDefinition<T>, entityId: string, sessionId?: SessionId): DurableEntityRecord<T> | undefined;
+  get<T>(
+    def: DurableEntityDefinition<T>,
+    entityId: string,
+    sessionId?: SessionId,
+    tenantId?: string,
+  ): DurableEntityRecord<T> | undefined;
   list<T>(
     def: DurableEntityDefinition<T>,
-    options?: { readonly sessionId?: SessionId; readonly limit?: number },
+    options?: { readonly sessionId?: SessionId; readonly tenantId?: string; readonly limit?: number },
   ): readonly DurableEntityRecord<T>[];
   getRaw(input: {
     readonly scope: DurableEntityScope;
     readonly sessionId?: SessionId;
+    readonly tenantId?: string;
     readonly entityType: string;
     readonly entityId: string;
   }): DurableEntityRecord<unknown> | undefined;
   listRaw(input: {
     readonly scope: DurableEntityScope;
     readonly sessionId?: SessionId;
+    readonly tenantId?: string;
     readonly entityType: string;
     readonly limit?: number;
   }): readonly DurableEntityRecord<unknown>[];
   putRaw(input: {
     readonly scope: DurableEntityScope;
     readonly sessionId?: SessionId;
+    readonly tenantId?: string;
     readonly entityType: string;
     readonly entityId: string;
     readonly value: unknown;
@@ -156,6 +166,7 @@ export interface DurableEntityStore {
   deleteRaw(input: {
     readonly scope: DurableEntityScope;
     readonly sessionId?: SessionId;
+    readonly tenantId?: string;
     readonly entityType: string;
     readonly entityId: string;
     readonly expectedRev?: number;
@@ -193,14 +204,45 @@ function validateEntityId(entityId: string): void {
   }
 }
 
-function validateScopeAndSession(scope: DurableEntityScope, sessionId: SessionId | undefined): string {
+function validateTenantId(tenantId: string | undefined): string | undefined {
+  if (tenantId === undefined) return undefined;
+  if (tenantId.length === 0 || tenantId.length > ENTITY_ID_MAX_CHARS || tenantId === '.' || tenantId === '..') {
+    throw new EntityValidationError(`Invalid tenantId "${tenantId}"`);
+  }
+  for (let i = 0; i < tenantId.length; i += 1) {
+    const code = tenantId.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2f /* / */ || code === 0x5c /* \ */) {
+      throw new EntityValidationError('tenantId must not contain control characters or path separators');
+    }
+  }
+  return tenantId;
+}
+
+function validateScopeAndSession(
+  scope: DurableEntityScope,
+  sessionId: SessionId | undefined,
+  tenantId: string | undefined,
+): string {
   if (scope === 'session') {
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw new EntityValidationError('Session-scoped entity requires a non-empty sessionId');
     }
     return `session:${sessionId}`;
   }
-  return 'global';
+  const validTenant = validateTenantId(tenantId);
+  return validTenant !== undefined ? `global:${validTenant}` : 'global';
+}
+
+function assertRegisteredScope(
+  def: DurableEntityDefinition<unknown> | undefined,
+  scope: DurableEntityScope,
+  entityType: string,
+): void {
+  if (def !== undefined && def.scope !== scope) {
+    throw new EntityValidationError(
+      `Entity "${entityType}" is registered as scope "${def.scope}", got "${scope}"`,
+    );
+  }
 }
 
 function assertPayloadValid(value: unknown): string {
@@ -324,13 +366,14 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   const queryOne = <T>(
     scope: DurableEntityScope,
     sessionId: SessionId | undefined,
+    tenantId: string | undefined,
     entityType: string,
     entityId: string,
     def: DurableEntityDefinition<T> | undefined,
   ): DurableEntityRecord<T> | undefined => {
     validateEntityType(entityType);
     validateEntityId(entityId);
-    const scopeKey = validateScopeAndSession(scope, sessionId);
+    const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
     const row = storage.sql
       .exec<EntityRow>(
         'SELECT * FROM dsh_durable_entities WHERE scope_key = ? AND entity_type = ? AND entity_id = ?',
@@ -346,6 +389,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   const queryList = <T>(
     scope: DurableEntityScope,
     sessionId: SessionId | undefined,
+    tenantId: string | undefined,
     entityType: string,
     def: DurableEntityDefinition<T> | undefined,
     limit = 200,
@@ -354,7 +398,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) {
       throw new RangeError(`limit must be an integer between 1 and 2000, got ${String(limit)}`);
     }
-    const scopeKey = validateScopeAndSession(scope, sessionId);
+    const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
     const rows = storage.sql
       .exec<EntityRow>(
         'SELECT * FROM dsh_durable_entities WHERE scope_key = ? AND entity_type = ? ORDER BY updated_at DESC, entity_id ASC LIMIT ?',
@@ -369,6 +413,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   const putSync = <T>(
     scope: DurableEntityScope,
     sessionId: SessionId | undefined,
+    tenantId: string | undefined,
     entityType: string,
     entityId: string,
     version: number,
@@ -379,7 +424,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   ): DurableEntityRecord<T> => {
     validateEntityType(entityType);
     validateEntityId(entityId);
-    const scopeKey = validateScopeAndSession(scope, sessionId);
+    const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
     const validatedValue = def !== undefined ? def.parse(value) : value;
     const encoded = assertPayloadValid(validatedValue);
 
@@ -452,6 +497,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   const deleteSync = (
     scope: DurableEntityScope,
     sessionId: SessionId | undefined,
+    tenantId: string | undefined,
     entityType: string,
     entityId: string,
     expectedRev: number | undefined,
@@ -459,7 +505,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
   ): boolean => {
     validateEntityType(entityType);
     validateEntityId(entityId);
-    const scopeKey = validateScopeAndSession(scope, sessionId);
+    const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
     const existing = storage.sql
       .exec<{ rev: number }>(
         'SELECT rev FROM dsh_durable_entities WHERE scope_key = ? AND entity_type = ? AND entity_id = ?',
@@ -502,6 +548,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     fn: (tx: DurableEntityTx) => R extends PromiseLike<unknown> ? never : R,
   ): Promise<DurableEntityCommitResult<R>> => {
     const sessionId = input.sessionId;
+    const tenantId = validateTenantId(input.tenantId);
     if (
       sessionId !== undefined &&
       input.allowActiveWriteHandle !== true &&
@@ -537,9 +584,20 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         ensureNextSeq();
         const ts = now();
         let addedBytes = 0;
+        const encodedBatch: Array<{ readonly ev: DurableCommittedEvent; readonly json: string }> = [];
         for (const ev of events) {
           const json = JSON.stringify(ev);
-          addedBytes += utf8Encoder.encode(json).byteLength;
+          if (json === undefined) {
+            throw new EntityValidationError('Session event payload must be JSON serializable');
+          }
+          const byteLength = utf8Encoder.encode(json).byteLength;
+          if (byteLength > STORAGE_PAYLOAD_BUDGET.maxStringBytes) {
+            throw new EntityValidationError('Session event exceeds serialized byte budget');
+          }
+          addedBytes += byteLength;
+          encodedBatch.push({ ev, json });
+        }
+        for (const { ev, json } of encodedBatch) {
           storage.sql.exec(
             'INSERT INTO dsh_durable_session_events (session_id, seq, event_json) VALUES (?, ?, ?)',
             sessionId!,
@@ -560,15 +618,16 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
 
       const tx: DurableEntityTx = {
         get(def, entityId) {
-          return queryOne(def.scope, sessionId, def.type, entityId, def);
+          return queryOne(def.scope, sessionId, tenantId, def.type, entityId, def);
         },
         list(def, listOptions) {
-          return queryList(def.scope, sessionId, def.type, def, listOptions?.limit);
+          return queryList(def.scope, sessionId, tenantId, def.type, def, listOptions?.limit);
         },
         put(def, entityId, value, putOptions) {
           return putSync(
             def.scope,
             sessionId,
+            tenantId,
             def.type,
             entityId,
             def.version,
@@ -579,10 +638,30 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
           );
         },
         delete(def, entityId, deleteOptions) {
-          return deleteSync(def.scope, sessionId, def.type, entityId, deleteOptions?.expectedRev, changes);
+          return deleteSync(def.scope, sessionId, tenantId, def.type, entityId, deleteOptions?.expectedRev, changes);
         },
         appendSessionEvents(inputs) {
           if (inputs.length === 0) return [];
+          for (const tuple of inputs) {
+            const [, data, surfaceOpts] = tuple;
+            if (data === undefined) {
+              throw new EntityValidationError('Session event data must not be undefined');
+            }
+            const dataViolation = scanPayloadBudget(data, STORAGE_PAYLOAD_BUDGET);
+            if (dataViolation !== undefined) {
+              throw new EntityValidationError(
+                `Session event payload violated ${dataViolation.face} budget (${dataViolation.limit})`,
+              );
+            }
+            if (surfaceOpts !== undefined) {
+              const optsViolation = scanPayloadBudget(surfaceOpts, STORAGE_PAYLOAD_BUDGET);
+              if (optsViolation !== undefined) {
+                throw new EntityValidationError(
+                  `Session event options violated ${optsViolation.face} budget (${optsViolation.limit})`,
+                );
+              }
+            }
+          }
           let seqCursor = ensureNextSeq();
           const ts = now();
           const built: SessionEvent[] = inputs.map(tuple => {
@@ -597,6 +676,9 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         appendPluginEvent(type, data, pluginOptions) {
           if (!PLUGIN_RECORD_TYPE_RE.test(type)) {
             throw new EntityValidationError(`Invalid plugin event type "${type}" (must match plugin:namespace/name)`);
+          }
+          if (data === undefined) {
+            throw new EntityValidationError('Plugin event data must not be undefined');
           }
           const violation = scanPayloadBudget(data, STORAGE_PAYLOAD_BUDGET);
           if (violation !== undefined) {
@@ -618,6 +700,14 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
 
       const out = fn(tx);
       if (isThenable(out)) {
+        const thenFn = Reflect.get(out as object, 'then');
+        if (typeof thenFn === 'function') {
+          try {
+            Reflect.apply(thenFn, out, [() => {}, () => {}]);
+          } catch {
+            // Ignore synchronous getter/then errors while failing closed below.
+          }
+        }
         throw new TypeError('DurableEntityStore.commit callback must be synchronous (cannot return a Promise)');
       }
       return out;
@@ -626,14 +716,11 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     if (changes.length > 0 || committedEvents.length > 0) {
       await storage.sync();
     }
-    if (sessionId !== undefined && committedEvents.length > 0) {
-      const sessionEventsOnly = committedEvents.filter((ev): ev is SessionEvent => !ev.type.startsWith('plugin:'));
-      if (sessionEventsOnly.length > 0) {
-        try {
-          options.onSessionEvents?.(sessionId, sessionEventsOnly);
-        } catch {
-          // Isolate observer faults.
-        }
+    if (sessionId !== undefined && committedEvents.length > 0 && input.emitSessionEvents !== false) {
+      try {
+        options.onSessionEvents?.(sessionId, committedEvents as readonly SessionEvent[]);
+      } catch {
+        // Isolate observer faults.
       }
     }
     if (changes.length > 0) {
@@ -651,34 +738,32 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       registry.set(def.type, def as DurableEntityDefinition<unknown>);
     },
     commit,
-    get(def, entityId, sessionId) {
-      return queryOne(def.scope, sessionId, def.type, entityId, def);
+    get(def, entityId, sessionId, tenantId) {
+      return queryOne(def.scope, sessionId, tenantId, def.type, entityId, def);
     },
     list(def, listOptions) {
-      return queryList(def.scope, listOptions?.sessionId, def.type, def, listOptions?.limit);
+      return queryList(def.scope, listOptions?.sessionId, listOptions?.tenantId, def.type, def, listOptions?.limit);
     },
     getRaw(input) {
       const def = registry.get(input.entityType);
-      return queryOne(input.scope, input.sessionId, input.entityType, input.entityId, def);
+      assertRegisteredScope(def, input.scope, input.entityType);
+      return queryOne(input.scope, input.sessionId, input.tenantId, input.entityType, input.entityId, def);
     },
     listRaw(input) {
       const def = registry.get(input.entityType);
-      return queryList(input.scope, input.sessionId, input.entityType, def, input.limit);
+      assertRegisteredScope(def, input.scope, input.entityType);
+      return queryList(input.scope, input.sessionId, input.tenantId, input.entityType, def, input.limit);
     },
     async putRaw(input) {
       const def = registry.get(input.entityType);
-      if (def !== undefined && def.scope !== input.scope) {
-        throw new EntityValidationError(
-          `Entity "${input.entityType}" is registered as scope "${def.scope}", got "${input.scope}"`,
-        );
-      }
+      assertRegisteredScope(def, input.scope, input.entityType);
       const adHocDef: DurableEntityDefinition<unknown> = def ?? {
         type: input.entityType,
         version: 1,
         scope: input.scope,
         parse: v => v,
       };
-      const res = await commit({ sessionId: input.sessionId }, tx => {
+      const res = await commit({ sessionId: input.sessionId, tenantId: input.tenantId }, tx => {
         const record = tx.put(adHocDef, input.entityId, input.value, {
           ...(input.expectedRev !== undefined ? { expectedRev: input.expectedRev } : {}),
         });
@@ -691,13 +776,14 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     },
     async deleteRaw(input) {
       const def = registry.get(input.entityType);
+      assertRegisteredScope(def, input.scope, input.entityType);
       const adHocDef: DurableEntityDefinition<unknown> = def ?? {
         type: input.entityType,
         version: 1,
         scope: input.scope,
         parse: v => v,
       };
-      const res = await commit({ sessionId: input.sessionId }, tx =>
+      const res = await commit({ sessionId: input.sessionId, tenantId: input.tenantId }, tx =>
         tx.delete(adHocDef, input.entityId, {
           ...(input.expectedRev !== undefined ? { expectedRev: input.expectedRev } : {}),
         }),

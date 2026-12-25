@@ -106,6 +106,31 @@ export interface DurableControlPlaneClient {
     query?: { readonly expectedRev?: number },
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly deleted: boolean; readonly entityType: string; readonly entityId: string }>;
+  listGlobalEntities(
+    entityType: string,
+    query?: { readonly limit?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entities: readonly Record<string, unknown>[] }>;
+  getGlobalEntity(
+    entityType: string,
+    entityId: string,
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entity: Record<string, unknown> }>;
+  putGlobalEntity(
+    entityType: string,
+    entityId: string,
+    input: {
+      readonly value: unknown;
+      readonly expectedRev?: number;
+    },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entity: Record<string, unknown>; readonly committedEvents: readonly unknown[] }>;
+  deleteGlobalEntity(
+    entityType: string,
+    entityId: string,
+    query?: { readonly expectedRev?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly deleted: boolean; readonly entityType: string; readonly entityId: string }>;
   forkSession(
     sessionId: string,
     input: { readonly newSessionId: string; readonly atSeq?: number; readonly origin?: 'subagent' | 'side' | 'rewind' },
@@ -358,6 +383,44 @@ export function createDurableControlPlaneClient(
       return requestJson(
         'DELETE',
         `/sessions/${enc(sessionId)}/entities/${enc(entityType)}/${enc(entityId)}${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
+    },
+    listGlobalEntities(entityType, query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      const qs = params.toString();
+      return requestJson(
+        'GET',
+        `/entities/${enc(entityType)}${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
+    },
+    getGlobalEntity(entityType, entityId, callOptions) {
+      return requestJson(
+        'GET',
+        `/entities/${enc(entityType)}/${enc(entityId)}`,
+        undefined,
+        callOptions,
+      );
+    },
+    putGlobalEntity(entityType, entityId, input, callOptions) {
+      return requestJson(
+        'PUT',
+        `/entities/${enc(entityType)}/${enc(entityId)}`,
+        input,
+        callOptions,
+      );
+    },
+    deleteGlobalEntity(entityType, entityId, query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.expectedRev !== undefined) params.set('expectedRev', String(query.expectedRev));
+      const qs = params.toString();
+      return requestJson(
+        'DELETE',
+        `/entities/${enc(entityType)}/${enc(entityId)}${qs.length > 0 ? `?${qs}` : ''}`,
         undefined,
         callOptions,
       );
