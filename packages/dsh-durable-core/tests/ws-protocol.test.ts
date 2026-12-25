@@ -94,4 +94,40 @@ test('parseServerWsFrame validates all server frames and rejects malformed paylo
     parseServerWsFrame(JSON.stringify({ type: 'harness/event', event: { kind: 'session_recovered', sessionId: 's1', repairedToolCalls: -1 } })).ok,
     false,
   );
+
+  assert.deepEqual(
+    parseClientWsFrame(JSON.stringify({ type: 'presence/set', clientId: 'tab-1', label: 'Alice', status: 'typing' })),
+    {
+      ok: true,
+      frame: { type: 'presence/set', clientId: 'tab-1', label: 'Alice', status: 'typing' },
+    },
+  );
+  assert.equal(parseClientWsFrame(JSON.stringify({ type: 'presence/set', clientId: '' })).ok, false);
+
+  assert.deepEqual(
+    parseServerWsFrame(
+      JSON.stringify({ type: 'session/delta', sessionId: 's1', turn: 1, step: 1, channel: 'text', delta: 'hi' }),
+    ),
+    {
+      ok: true,
+      frame: { type: 'session/delta', sessionId: 's1' as never, turn: 1, step: 1, channel: 'text', delta: 'hi' },
+    },
+  );
+  assert.deepEqual(
+    parseServerWsFrame(
+      JSON.stringify({
+        type: 'presence/update',
+        sessionId: 's1',
+        clients: [{ clientId: 'tab-1', label: 'Alice', status: 'viewing', updatedAt: 100 }],
+      }),
+    ),
+    {
+      ok: true,
+      frame: {
+        type: 'presence/update',
+        sessionId: 's1' as never,
+        clients: [{ clientId: 'tab-1', label: 'Alice', status: 'viewing', updatedAt: 100 }],
+      },
+    },
+  );
 });

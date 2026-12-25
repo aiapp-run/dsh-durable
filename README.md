@@ -15,8 +15,8 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 
 | Package | Purpose | Target Runtime |
 | --- | --- | --- |
-| [`@aiapp-dsh/dsh-durable`](./packages/dsh-durable) | Unified entrypoint package: root `.` / `./core` / `./harness` / `./turn-runner` / `./session-stream` / `./ws-protocol` / `./control-plane` re-export runtime-agnostic core; `./cloudflare`, `./browser`, `./node` expose runtime adapters | Any JS/TS runtime |
-| [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, `DurableTurnRunner`, `SessionEventStream`, `ws-protocol`, `control-plane`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin | Any JS/TS runtime |
+| [`@aiapp-dsh/dsh-durable`](./packages/dsh-durable) | Unified entrypoint package: root `.` / `./core` / `./harness` / `./turn-runner` / `./scheduler` / `./session-stream` / `./ws-protocol` / `./control-plane` re-export runtime-agnostic core; `./cloudflare`, `./browser`, `./node` expose runtime adapters | Any JS/TS runtime |
+| [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, `DurableTurnRunner`, `DurableTaskScheduler`, `SessionEventStream`, `ws-protocol`, `control-plane`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin | Any JS/TS runtime |
 | [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `createDshDurableObjectController`, `createDshDurableObjectRuntime`, `createHibernatableSessionBridge`, & `createDshDurableObjectFetchHandler` | Cloudflare Workers / Durable Objects |
 | [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks (`acquireBrowserStorageLock`), IndexedDB KV (`createIndexedDbKvHandle`), & reconnecting WebSocket client (`createDurableSessionClient`) | Browser / WebWorker |
 | [`@aiapp-dsh/dsh-durable-node`](./packages/dsh-durable-node) | `createNodeSqliteHandle` (WAL `node:sqlite`), SQLite KV, `createNodeDurableRuntime`, & `createNodeDurableHttpServer` (HTTP + SSE) | Node.js (>=22.5) |

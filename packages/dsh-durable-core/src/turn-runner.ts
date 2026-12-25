@@ -16,6 +16,7 @@ import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-
 import type { DurableHarness } from './harness.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 import type { DurableScheduleClock } from './schedule-clock.ts';
+import type { DurableTaskScheduler } from './scheduler.ts';
 import type {
   DurableToolApprovalLedger,
   ToolApprovalRequest,
@@ -26,7 +27,9 @@ type MessageIdType = UserMessageData['id'];
 type ToolCallIdType = SessionEvent<'tool/call'>['data']['callId'];
 
 const TURNS_TABLE = 'turns';
+const QUEUE_TABLE = 'queue';
 const DEFAULT_MAX_STEPS = 16;
+const MAX_QUEUE_PER_SESSION = 64;
 
 export class TurnAlreadyActiveError extends Error {
   readonly sessionId: SessionId;
@@ -69,6 +72,7 @@ export interface DurableTurnModelAdapter {
     readonly step: number;
     readonly events: readonly SessionEvent[];
     readonly signal?: AbortSignal;
+    readonly onDelta?: (delta: { readonly channel: 'text' | 'reasoning'; readonly delta: string }) => void;
   }): Promise<DurableTurnModelStepResult>;
 }
 
@@ -94,7 +98,19 @@ export type DurableTurnStatus =
   | 'awaiting_approval'
   | 'blocked_reconciliation'
   | 'completed'
+  | 'cancelled'
   | 'failed';
+
+export type DurableQueuedInputMode = 'follow_up' | 'steer';
+
+export interface DurableQueuedInput {
+  readonly id: string;
+  readonly sessionId: SessionId;
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly mode: DurableQueuedInputMode;
+  readonly createdAt: number;
+}
 
 export interface DurableTurnPendingApproval {
   readonly approvalId: string;
@@ -132,6 +148,7 @@ export interface DurableTurnSubmitInput {
 
 export type DurableTurnRunOutcome =
   | { readonly status: 'completed'; readonly state: DurableTurnState }
+  | { readonly status: 'cancelled'; readonly state: DurableTurnState }
   | { readonly status: 'awaiting_approval'; readonly state: DurableTurnState; readonly approvalId: string }
   | { readonly status: 'blocked_reconciliation'; readonly state: DurableTurnState; readonly callId: string }
   | { readonly status: 'duplicate'; readonly duplicate: Exclude<RequestBeginResult, { kind: 'admitted' }> };
@@ -146,6 +163,7 @@ export interface DurableTurnRunnerOptions {
   readonly tools: DurableTurnToolExecutor;
   readonly requireApproval?: DurableTurnApprovalDecider;
   readonly clock?: DurableScheduleClock;
+  readonly scheduler?: Pick<DurableTaskScheduler, 'scheduleResumeTurn'>;
   readonly maxSteps?: number;
   readonly unitName?: string;
   readonly now?: () => number;
@@ -155,6 +173,14 @@ export interface DurableTurnRunner {
   open(): Promise<void>;
   submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome>;
   resumeTurn(sessionId: SessionId, options?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome>;
+  cancelTurn(sessionId: SessionId, reason?: string): Promise<{ readonly cancelled: boolean; readonly state?: DurableTurnState }>;
+  enqueueInput(input: {
+    readonly sessionId: SessionId;
+    readonly requestId: string;
+    readonly prompt: string;
+    readonly mode?: DurableQueuedInputMode;
+  }): Promise<DurableQueuedInput>;
+  listQueue(sessionId: SessionId): readonly DurableQueuedInput[];
   scheduleResume(sessionId: SessionId, delayMs?: number): () => void;
   getTurnState(sessionId: SessionId): DurableTurnState | undefined;
   close(): Promise<void>;
@@ -174,8 +200,81 @@ function isTurnStatus(value: unknown): value is DurableTurnStatus {
     value === 'awaiting_approval' ||
     value === 'blocked_reconciliation' ||
     value === 'completed' ||
+    value === 'cancelled' ||
     value === 'failed'
   );
+}
+
+function parseQueuedInput(raw: unknown): DurableQueuedInput | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const id = Reflect.get(raw, 'id');
+  const sessionId = Reflect.get(raw, 'sessionId');
+  const requestId = Reflect.get(raw, 'requestId');
+  const prompt = Reflect.get(raw, 'prompt');
+  const mode = Reflect.get(raw, 'mode');
+  const createdAt = Reflect.get(raw, 'createdAt');
+  if (
+    typeof id !== 'string' ||
+    id.length === 0 ||
+    typeof sessionId !== 'string' ||
+    sessionId.length === 0 ||
+    typeof requestId !== 'string' ||
+    requestId.length === 0 ||
+    typeof prompt !== 'string' ||
+    prompt.length === 0 ||
+    (mode !== 'follow_up' && mode !== 'steer') ||
+    typeof createdAt !== 'number' ||
+    !Number.isSafeInteger(createdAt)
+  ) {
+    return undefined;
+  }
+  return {
+    id,
+    sessionId: sessionId as SessionId,
+    requestId,
+    prompt,
+    mode,
+    createdAt,
+  };
+}
+
+interface AbortControllerHandle {
+  readonly signal?: AbortSignal;
+  abort(reason?: unknown): void;
+  dispose(): void;
+}
+
+function createChainedAbortController(parentSignal?: AbortSignal): AbortControllerHandle {
+  const ctor: unknown = Reflect.get(globalThis, 'AbortController');
+  if (typeof ctor !== 'function') {
+    return {
+      ...(parentSignal !== undefined ? { signal: parentSignal } : {}),
+      abort() {},
+      dispose() {},
+    };
+  }
+  const instance: unknown = Reflect.construct(ctor, []);
+  const signal = Reflect.get(instance as object, 'signal') as AbortSignal;
+  const abortFn = Reflect.get(instance as object, 'abort') as (reason?: unknown) => void;
+  const onParentAbort = (): void => {
+    abortFn.call(instance, parentSignal?.reason);
+  };
+  if (parentSignal !== undefined) {
+    if (parentSignal.aborted) {
+      abortFn.call(instance, parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal,
+    abort(reason?: unknown) {
+      abortFn.call(instance, reason);
+    },
+    dispose() {
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
 }
 
 function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
@@ -402,8 +501,55 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   let opening: Promise<void> | undefined;
   let closed = false;
   const records = new Map<SessionId, StoredTurnRecord>();
+  const queuedBySession = new Map<SessionId, DurableQueuedInput[]>();
   const activeSessions = new Set<SessionId>();
+  const activeCancels = new Map<
+    SessionId,
+    {
+      cancel(reason: string): void;
+      isCancelled(): boolean;
+    }
+  >();
   const scheduledTimers = new Set<() => void>();
+
+  const getSessionQueue = (sessionId: SessionId): DurableQueuedInput[] => {
+    let list = queuedBySession.get(sessionId);
+    if (!list) {
+      list = [];
+      queuedBySession.set(sessionId, list);
+    }
+    return list;
+  };
+
+  const popQueueItems = async (
+    sessionId: SessionId,
+    mode: DurableQueuedInputMode,
+    maxCount: number,
+  ): Promise<DurableQueuedInput[]> => {
+    const kv = assertOpen();
+    const list = queuedBySession.get(sessionId);
+    if (!list || list.length === 0) return [];
+    const popped: DurableQueuedInput[] = [];
+    const remaining: DurableQueuedInput[] = [];
+    for (const item of list) {
+      if (item.mode === mode && popped.length < maxCount) {
+        popped.push(item);
+      } else {
+        remaining.push(item);
+      }
+    }
+    if (popped.length === 0) return [];
+    if (remaining.length === 0) {
+      queuedBySession.delete(sessionId);
+    } else {
+      queuedBySession.set(sessionId, remaining);
+    }
+    await kv.deleteRecords(
+      QUEUE_TABLE,
+      popped.map(item => item.id),
+    );
+    return popped;
+  };
 
   const assertOpen = (): KvUnit => {
     if (closed || unit === undefined) {
@@ -550,6 +696,25 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
       isStepOpen = false;
 
+      if (step > 1) {
+        const steers = await popQueueItems(sessionId, 'steer', MAX_QUEUE_PER_SESSION);
+        if (steers.length > 0) {
+          const steerEvents: SessionEvent[] = steers.map(item => ({
+            type: 'user/message',
+            seq: SessionSeq(seqRef.value++),
+            time: now(),
+            surfaceOp: 'append',
+            data: {
+              id: makeMessageId(),
+              role: 'user',
+              content: [{ type: 'text', text: item.prompt }],
+              source: { kind: 'user' },
+            },
+          }));
+          await appendAndFlush(handle, steerEvents);
+        }
+      }
+
       const history = (await handle.read(0)).events;
       const modelResult = await options.model.generateStep({
         sessionId,
@@ -557,6 +722,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         step,
         events: history,
         ...(signal !== undefined ? { signal } : {}),
+        onDelta(delta) {
+          options.durableHarness.events.publishDelta({
+            sessionId,
+            turn: current.turn,
+            step,
+            channel: delta.channel,
+            delta: delta.delta,
+          });
+        },
       });
 
       const toolCalls = modelResult.toolCalls ?? [];
@@ -671,37 +845,48 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     return { status: 'completed', state: redactTurnState(current) };
   };
 
-  return {
-    open() {
-      if (unit !== undefined) return Promise.resolve();
-      if (opening !== undefined) return opening;
-      opening = (async () => {
-        if (options.backend.kv === undefined) {
-          throw new Error('StorageBackend does not provide kv facet');
-        }
-        closed = false;
-        const openedUnit = await options.backend.kv.open({
-          name: unitName,
-          version: 1,
-          tables: [TURNS_TABLE],
-          hasGlobal: false,
-        });
-        unit = openedUnit;
-        const snapshot = await openedUnit.loadAll();
-        const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
-        for (const raw of Object.values(rawTable)) {
-          const parsed = parseStoredTurnRecord(raw);
-          if (parsed !== undefined) {
-            records.set(parsed.sessionId, parsed);
-          }
-        }
-      })().finally(() => {
-        opening = undefined;
+  const abortOpenTurn = async (
+    handle: SessionHandle,
+    record: StoredTurnRecord,
+  ): Promise<StoredTurnRecord> => {
+    const events = (await handle.read(0)).events;
+    const analysis = analyzeOpenLog(events);
+    let seq = events.length;
+    const endTime = now();
+    const closers: SessionEvent[] = [];
+    if (analysis.openStep !== null) {
+      closers.push({
+        type: 'step/end',
+        seq: SessionSeq(seq++),
+        time: endTime,
+        data: { turn: record.turn, step: analysis.openStep },
       });
-      return opening;
-    },
+    }
+    if (analysis.openTurn !== null) {
+      closers.push({
+        type: 'turn/end',
+        seq: SessionSeq(seq++),
+        time: endTime,
+        data: { turn: analysis.openTurn, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      });
+    }
+    if (closers.length > 0) {
+      await appendAndFlush(handle, closers);
+    }
+    const cancelledRecord = await saveRecord({
+      ...record,
+      status: 'cancelled',
+      pendingApproval: undefined,
+      pendingApprovalToken: undefined,
+      pendingArguments: undefined,
+      blockedCallId: undefined,
+      updatedAt: endTime,
+    });
+    await options.policy.requests.fail(record.requestId, 'turn_cancelled').catch(() => undefined);
+    return cancelledRecord;
+  };
 
-    async submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> {
+  const runSingleTurn = async (input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> => {
       assertOpen();
       if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
         throw new TypeError('submitTurn requires a non-empty requestId');
@@ -718,7 +903,12 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         throw new TurnAlreadyActiveError(input.sessionId);
       }
       const priorRecord = records.get(input.sessionId);
-      if (priorRecord !== undefined && priorRecord.status !== 'completed' && priorRecord.status !== 'failed') {
+      if (
+        priorRecord !== undefined &&
+        priorRecord.status !== 'completed' &&
+        priorRecord.status !== 'failed' &&
+        priorRecord.status !== 'cancelled'
+      ) {
         throw new TurnAlreadyActiveError(input.sessionId);
       }
 
@@ -733,7 +923,17 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
       activeSessions.add(input.sessionId);
 
-      const signal = input.signal;
+      const abortHandle = createChainedAbortController(input.signal);
+      let cancelledByUser = false;
+      activeCancels.set(input.sessionId, {
+        cancel(reason: string) {
+          cancelledByUser = true;
+          abortHandle.abort(new Error(reason));
+        },
+        isCancelled: () => cancelledByUser,
+      });
+
+      const signal = abortHandle.signal;
       let handle: SessionHandle | undefined;
       let currentRecord: StoredTurnRecord | undefined;
       try {
@@ -781,6 +981,10 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
         return await runStepsFrom(handle, input.sessionId, currentRecord, 1, false, seqRef, signal);
       } catch (error) {
+        if (cancelledByUser && handle !== undefined && currentRecord !== undefined) {
+          const cancelled = await abortOpenTurn(handle, currentRecord);
+          return { status: 'cancelled', state: redactTurnState(cancelled) };
+        }
         const errorCode =
           error instanceof Error && error.name.length > 0 ? error.name : 'turn_execution_failed';
         if (
@@ -798,15 +1002,25 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         await options.policy.requests.fail(input.requestId, errorCode).catch(() => undefined);
         throw error;
       } finally {
+        activeCancels.delete(input.sessionId);
+        abortHandle.dispose();
         await handle?.close().catch(() => undefined);
         activeSessions.delete(input.sessionId);
       }
-    },
+  };
 
-    async resumeTurn(sessionId: SessionId, resumeOptions?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome> {
+  const runSingleResume = async (
+    sessionId: SessionId,
+    resumeOptions?: { readonly signal?: AbortSignal },
+  ): Promise<DurableTurnRunOutcome> => {
       assertOpen();
       const stored = records.get(sessionId);
-      if (stored === undefined || stored.status === 'completed' || stored.status === 'failed') {
+      if (
+        stored === undefined ||
+        stored.status === 'completed' ||
+        stored.status === 'failed' ||
+        stored.status === 'cancelled'
+      ) {
         throw new NoResumableTurnError(sessionId);
       }
       if (activeSessions.has(sessionId)) {
@@ -814,7 +1028,17 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
       activeSessions.add(sessionId);
 
-      const signal = resumeOptions?.signal;
+      const abortHandle = createChainedAbortController(resumeOptions?.signal);
+      let cancelledByUser = false;
+      activeCancels.set(sessionId, {
+        cancel(reason: string) {
+          cancelledByUser = true;
+          abortHandle.abort(new Error(reason));
+        },
+        isCancelled: () => cancelledByUser,
+      });
+
+      const signal = abortHandle.signal;
       let handle: SessionHandle | undefined;
       let currentRecord: StoredTurnRecord = stored;
       try {
@@ -918,6 +1142,10 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           signal,
         );
       } catch (error) {
+        if (cancelledByUser && handle !== undefined) {
+          const cancelled = await abortOpenTurn(handle, currentRecord);
+          return { status: 'cancelled', state: redactTurnState(cancelled) };
+        }
         if (error instanceof SessionAlreadyOwnedError || error instanceof TurnAlreadyActiveError) {
           throw error;
         }
@@ -932,14 +1160,153 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         await options.policy.requests.fail(currentRecord.requestId, errorCode).catch(() => undefined);
         throw error;
       } finally {
+        activeCancels.delete(sessionId);
+        abortHandle.dispose();
         await handle?.close().catch(() => undefined);
         activeSessions.delete(sessionId);
       }
+  };
+
+  const drainFollowUps = async (sessionId: SessionId, initialOutcome: DurableTurnRunOutcome): Promise<DurableTurnRunOutcome> => {
+    let outcome = initialOutcome;
+    while (outcome.status === 'completed') {
+      const nextFollowUps = await popQueueItems(sessionId, 'follow_up', 1);
+      const next = nextFollowUps[0];
+      if (next === undefined) break;
+      outcome = await runSingleTurn({
+        sessionId,
+        requestId: next.requestId,
+        prompt: next.prompt,
+      });
+    }
+    return outcome;
+  };
+
+  return {
+    open() {
+      if (unit !== undefined) return Promise.resolve();
+      if (opening !== undefined) return opening;
+      opening = (async () => {
+        if (options.backend.kv === undefined) {
+          throw new Error('StorageBackend does not provide kv facet');
+        }
+        closed = false;
+        const openedUnit = await options.backend.kv.open({
+          name: unitName,
+          version: 1,
+          tables: [TURNS_TABLE, QUEUE_TABLE],
+          hasGlobal: false,
+        });
+        unit = openedUnit;
+        const snapshot = await openedUnit.loadAll();
+        const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
+        for (const raw of Object.values(rawTable)) {
+          const parsed = parseStoredTurnRecord(raw);
+          if (parsed !== undefined) {
+            records.set(parsed.sessionId, parsed);
+          }
+        }
+        const rawQueue = snapshot.tables[QUEUE_TABLE] ?? {};
+        for (const raw of Object.values(rawQueue)) {
+          const parsed = parseQueuedInput(raw);
+          if (parsed !== undefined) {
+            getSessionQueue(parsed.sessionId).push(parsed);
+          }
+        }
+        for (const list of queuedBySession.values()) {
+          list.sort((a, b) => a.createdAt - b.createdAt);
+        }
+      })().finally(() => {
+        opening = undefined;
+      });
+      return opening;
+    },
+
+    async submitTurn(input: DurableTurnSubmitInput): Promise<DurableTurnRunOutcome> {
+      const outcome = await runSingleTurn(input);
+      return drainFollowUps(input.sessionId, outcome);
+    },
+
+    async resumeTurn(sessionId: SessionId, resumeOptions?: { readonly signal?: AbortSignal }): Promise<DurableTurnRunOutcome> {
+      const outcome = await runSingleResume(sessionId, resumeOptions);
+      return drainFollowUps(sessionId, outcome);
+    },
+
+    async cancelTurn(sessionId: SessionId, reason = 'user'): Promise<{ readonly cancelled: boolean; readonly state?: DurableTurnState }> {
+      assertOpen();
+      const active = activeCancels.get(sessionId);
+      if (active !== undefined) {
+        active.cancel(reason);
+        const current = records.get(sessionId);
+        return { cancelled: true, ...(current !== undefined ? { state: redactTurnState(current) } : {}) };
+      }
+      const stored = records.get(sessionId);
+      if (
+        stored === undefined ||
+        stored.status === 'completed' ||
+        stored.status === 'failed' ||
+        stored.status === 'cancelled'
+      ) {
+        return { cancelled: false };
+      }
+      if (stored.status === 'awaiting_approval' && stored.pendingApproval !== undefined && stored.pendingApprovalToken !== undefined) {
+        await options.approvals.cancel(stored.pendingApproval.approvalId, stored.pendingApprovalToken).catch(() => undefined);
+      }
+      const handle = await options.sessionPersistence.open(sessionId, 'write');
+      try {
+        const cancelled = await abortOpenTurn(handle, stored);
+        return { cancelled: true, state: redactTurnState(cancelled) };
+      } finally {
+        await handle.close();
+      }
+    },
+
+    async enqueueInput(input: {
+      readonly sessionId: SessionId;
+      readonly requestId: string;
+      readonly prompt: string;
+      readonly mode?: DurableQueuedInputMode;
+    }): Promise<DurableQueuedInput> {
+      const kv = assertOpen();
+      if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
+        throw new TypeError('enqueueInput requires a non-empty requestId');
+      }
+      if (typeof input.prompt !== 'string' || input.prompt.length === 0) {
+        throw new TypeError('enqueueInput requires a non-empty prompt');
+      }
+      const mode: DurableQueuedInputMode = input.mode ?? 'follow_up';
+      const list = getSessionQueue(input.sessionId);
+      if (list.length >= MAX_QUEUE_PER_SESSION) {
+        throw new RangeError(`Session input queue is at capacity (${MAX_QUEUE_PER_SESSION})`);
+      }
+      const item: DurableQueuedInput = {
+        id: crypto.randomUUID(),
+        sessionId: input.sessionId,
+        requestId: input.requestId,
+        prompt: input.prompt,
+        mode,
+        createdAt: now(),
+      };
+      await kv.putRecord(QUEUE_TABLE, item.id, item);
+      list.push(item);
+      return item;
+    },
+
+    listQueue(sessionId: SessionId): readonly DurableQueuedInput[] {
+      return [...(queuedBySession.get(sessionId) ?? [])];
     },
 
     scheduleResume(sessionId: SessionId, delayMs = 0): () => void {
+      if (options.scheduler !== undefined) {
+        let cancelled = false;
+        void options.scheduler.scheduleResumeTurn(sessionId, delayMs).catch(() => undefined);
+        return () => {
+          cancelled = true;
+          void cancelled;
+        };
+      }
       if (options.clock === undefined) {
-        throw new Error('scheduleResume requires DurableTurnRunnerOptions.clock');
+        throw new Error('scheduleResume requires DurableTurnRunnerOptions.scheduler or DurableTurnRunnerOptions.clock');
       }
       let cancelTimer: (() => void) | undefined;
       const wrappedCancel = (): void => {

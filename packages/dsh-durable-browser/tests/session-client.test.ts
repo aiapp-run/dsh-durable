@@ -246,3 +246,54 @@ test('createDurableSessionClient drops stale socket immediately when heartbeat s
   assert.equal(sockets.length, 2);
   client.close();
 });
+
+test('createDurableSessionClient handles session/delta, presence/update, and setPresence', () => {
+  const sockets: FakeClientSocket[] = [];
+  const deltas: unknown[] = [];
+  const presences: unknown[] = [];
+  const client = createDurableSessionClient({
+    url: 'wss://example.test/sessions/collab/ws',
+    createSocket() {
+      const sock = new FakeClientSocket();
+      sockets.push(sock);
+      return sock;
+    },
+    onDelta(delta) {
+      deltas.push(delta);
+    },
+    onPresence(clients) {
+      presences.push(clients);
+    },
+  });
+
+  sockets[0]!.emit('open', {});
+  assert.equal(client.setPresence('tab-1', { label: 'Alice', status: 'typing' }), true);
+  assert.deepEqual(sockets[0]!.sent[0], {
+    type: 'presence/set',
+    clientId: 'tab-1',
+    label: 'Alice',
+    status: 'typing',
+  });
+
+  sockets[0]!.emit('message', {
+    data: JSON.stringify({
+      type: 'session/delta',
+      sessionId: 'collab',
+      turn: 1,
+      step: 1,
+      channel: 'text',
+      delta: 'hi',
+    }),
+  });
+  sockets[0]!.emit('message', {
+    data: JSON.stringify({
+      type: 'presence/update',
+      sessionId: 'collab',
+      clients: [{ clientId: 'tab-1', label: 'Alice', status: 'typing', updatedAt: 100 }],
+    }),
+  });
+
+  assert.equal(deltas.length, 1);
+  assert.equal(presences.length, 1);
+  client.close();
+});

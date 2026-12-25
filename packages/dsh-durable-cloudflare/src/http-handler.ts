@@ -8,6 +8,7 @@ import {
   type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
   type DurablePolicyRuntime,
+  type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnRunner,
   type SessionEventStream,
@@ -20,7 +21,11 @@ export interface DshDurableObjectFetchHandlerOptions {
   readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'> & {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
-    readonly turnRunner?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
+    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
+    readonly turnRunner?: Pick<
+      DurableTurnRunner,
+      'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
+    >;
   };
   readonly maxBodyBytes?: number;
   readonly authorize?: (request: Request) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
@@ -153,7 +158,7 @@ export function createDshDurableObjectFetchHandler(
     options.createUpgradeResponse ??
     ((client: CfWebSocket) => new Response(null, Object.assign({ status: 101 }, { webSocket: client })));
 
-  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, turnRunner } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
     if (options.authorize !== undefined) {
@@ -223,6 +228,7 @@ export function createDshDurableObjectFetchHandler(
         durableHarness,
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
+        ...(scheduler !== undefined ? { scheduler } : {}),
         ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {

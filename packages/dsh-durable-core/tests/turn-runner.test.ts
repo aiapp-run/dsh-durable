@@ -145,6 +145,112 @@ test('DurableTurnRunner executes multi-step turn, deduplicates retries, and pers
   sql.close();
 });
 
+test('DurableTurnRunner streams ephemeral deltas, supports active/paused cancelTurn, and drains steer + follow_up queue', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+
+  const sid = SessionId('turn-stream-queue-cancel');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  const deltas: Array<{ channel: string; delta: string }> = [];
+  const unsubDelta = harness.events.subscribeDeltas(sid, d => {
+    deltas.push({ channel: d.channel, delta: d.delta });
+  });
+
+  let releaseCancelModel!: () => void;
+  const cancelModelStarted = new Promise<void>(resolve => {
+    releaseCancelModel = resolve;
+  });
+
+  const seenSteerPrompts: string[] = [];
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    model: {
+      async generateStep({ step, events, signal, onDelta }) {
+        if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('cancel me'))) {
+          onDelta?.({ channel: 'text', delta: 'partial ' });
+          releaseCancelModel();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }
+        for (const ev of events) {
+          if (ev.type === 'user/message') {
+            const txt = ev.data.content.map(c => (c.type === 'text' ? c.text : '')).join('');
+            if (txt.startsWith('STEER:') && !seenSteerPrompts.includes(txt)) {
+              seenSteerPrompts.push(txt);
+            }
+          }
+        }
+        if (step === 1 && !events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('FOLLOWUP:'))) {
+          onDelta?.({ channel: 'reasoning', delta: 'thinking...' });
+          onDelta?.({ channel: 'text', delta: 'running tool' });
+          return {
+            text: 'Running read tool',
+            toolCalls: [{ callId: 'call-q-1', name: 'read_item', arguments: '{}' }],
+          };
+        }
+        return { text: 'Done.' };
+      },
+    },
+    tools: {
+      async execute() {
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-steer-1', prompt: 'STEER: check X too', mode: 'steer' });
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-follow-1', prompt: 'FOLLOWUP: next turn', mode: 'follow_up' });
+        return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] };
+      },
+    },
+  });
+  await runner.open();
+  policy.toolReplay.registerToolPolicy('read_item', { sideEffect: 'read' });
+
+  // 1. Run turn 1 -> streams deltas, injects steer before step 2, then auto-drains follow_up as turn 2!
+  const outcome = await runner.submitTurn({ sessionId: sid, requestId: 'req-main-1', prompt: 'Start main' });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.state.turn, 2);
+  assert.deepEqual(seenSteerPrompts, ['STEER: check X too']);
+  assert.deepEqual(runner.listQueue(sid), []);
+  assert.ok(deltas.some(d => d.channel === 'reasoning' && d.delta === 'thinking...'));
+
+  // 2. Cancel an actively running turn via cancelTurn().
+  const activePromise = runner.submitTurn({ sessionId: sid, requestId: 'req-cancel-1', prompt: 'cancel me' });
+  await cancelModelStarted;
+  const cancelRes = await runner.cancelTurn(sid, 'user_stop');
+  assert.equal(cancelRes.cancelled, true);
+  const activeOutcome = await activePromise;
+  assert.equal(activeOutcome.status, 'cancelled');
+  assert.equal(runner.getTurnState(sid)?.status, 'cancelled');
+
+  const readHandle = await sp.open(sid, 'read');
+  const allEvents = (await readHandle.read(0)).events;
+  await readHandle.close();
+  const lastEvent = allEvents[allEvents.length - 1];
+  assert.equal(lastEvent?.type, 'turn/end');
+  if (lastEvent?.type === 'turn/end') {
+    assert.equal(lastEvent.data.reason.kind, 'aborted');
+  }
+
+  unsubDelta();
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
 test('DurableTurnRunner blocks crashed billing tool on resume, avoids re-execution, and completes after reconcile', async () => {
   const sql = createTestSqliteHandle();
   const sid = SessionId('turn-crash-bill');
@@ -357,6 +463,112 @@ test('DurableTurnRunner pauses for tool approval, redacts token, and resumes via
   sql.close();
 });
 
+test('DurableTurnRunner streams ephemeral deltas, supports active/paused cancelTurn, and drains steer + follow_up queue', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+
+  const sid = SessionId('turn-stream-queue-cancel');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  const deltas: Array<{ channel: string; delta: string }> = [];
+  const unsubDelta = harness.events.subscribeDeltas(sid, d => {
+    deltas.push({ channel: d.channel, delta: d.delta });
+  });
+
+  let releaseCancelModel!: () => void;
+  const cancelModelStarted = new Promise<void>(resolve => {
+    releaseCancelModel = resolve;
+  });
+
+  const seenSteerPrompts: string[] = [];
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    model: {
+      async generateStep({ step, events, signal, onDelta }) {
+        if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('cancel me'))) {
+          onDelta?.({ channel: 'text', delta: 'partial ' });
+          releaseCancelModel();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }
+        for (const ev of events) {
+          if (ev.type === 'user/message') {
+            const txt = ev.data.content.map(c => (c.type === 'text' ? c.text : '')).join('');
+            if (txt.startsWith('STEER:') && !seenSteerPrompts.includes(txt)) {
+              seenSteerPrompts.push(txt);
+            }
+          }
+        }
+        if (step === 1 && !events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('FOLLOWUP:'))) {
+          onDelta?.({ channel: 'reasoning', delta: 'thinking...' });
+          onDelta?.({ channel: 'text', delta: 'running tool' });
+          return {
+            text: 'Running read tool',
+            toolCalls: [{ callId: 'call-q-1', name: 'read_item', arguments: '{}' }],
+          };
+        }
+        return { text: 'Done.' };
+      },
+    },
+    tools: {
+      async execute() {
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-steer-1', prompt: 'STEER: check X too', mode: 'steer' });
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-follow-1', prompt: 'FOLLOWUP: next turn', mode: 'follow_up' });
+        return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] };
+      },
+    },
+  });
+  await runner.open();
+  policy.toolReplay.registerToolPolicy('read_item', { sideEffect: 'read' });
+
+  // 1. Run turn 1 -> streams deltas, injects steer before step 2, then auto-drains follow_up as turn 2!
+  const outcome = await runner.submitTurn({ sessionId: sid, requestId: 'req-main-1', prompt: 'Start main' });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.state.turn, 2);
+  assert.deepEqual(seenSteerPrompts, ['STEER: check X too']);
+  assert.deepEqual(runner.listQueue(sid), []);
+  assert.ok(deltas.some(d => d.channel === 'reasoning' && d.delta === 'thinking...'));
+
+  // 2. Cancel an actively running turn via cancelTurn().
+  const activePromise = runner.submitTurn({ sessionId: sid, requestId: 'req-cancel-1', prompt: 'cancel me' });
+  await cancelModelStarted;
+  const cancelRes = await runner.cancelTurn(sid, 'user_stop');
+  assert.equal(cancelRes.cancelled, true);
+  const activeOutcome = await activePromise;
+  assert.equal(activeOutcome.status, 'cancelled');
+  assert.equal(runner.getTurnState(sid)?.status, 'cancelled');
+
+  const readHandle = await sp.open(sid, 'read');
+  const allEvents = (await readHandle.read(0)).events;
+  await readHandle.close();
+  const lastEvent = allEvents[allEvents.length - 1];
+  assert.equal(lastEvent?.type, 'turn/end');
+  if (lastEvent?.type === 'turn/end') {
+    assert.equal(lastEvent.data.reason.kind, 'aborted');
+  }
+
+  unsubDelta();
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
 test('DurableTurnRunner rejects overlapping submitTurn, reports APPROVAL_EXPIRED on expired TTL, and preserves state on SessionAlreadyOwnedError', async () => {
   let fakeNow = 10_000;
   const sql = createTestSqliteHandle();
@@ -428,6 +640,112 @@ test('DurableTurnRunner rejects overlapping submitTurn, reports APPROVAL_EXPIRED
   const completed = await runner.resumeTurn(sid);
   assert.equal(completed.status, 'completed');
 
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner streams ephemeral deltas, supports active/paused cancelTurn, and drains steer + follow_up queue', async () => {
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend);
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals });
+
+  const sid = SessionId('turn-stream-queue-cancel');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  const deltas: Array<{ channel: string; delta: string }> = [];
+  const unsubDelta = harness.events.subscribeDeltas(sid, d => {
+    deltas.push({ channel: d.channel, delta: d.delta });
+  });
+
+  let releaseCancelModel!: () => void;
+  const cancelModelStarted = new Promise<void>(resolve => {
+    releaseCancelModel = resolve;
+  });
+
+  const seenSteerPrompts: string[] = [];
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    model: {
+      async generateStep({ step, events, signal, onDelta }) {
+        if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('cancel me'))) {
+          onDelta?.({ channel: 'text', delta: 'partial ' });
+          releaseCancelModel();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }
+        for (const ev of events) {
+          if (ev.type === 'user/message') {
+            const txt = ev.data.content.map(c => (c.type === 'text' ? c.text : '')).join('');
+            if (txt.startsWith('STEER:') && !seenSteerPrompts.includes(txt)) {
+              seenSteerPrompts.push(txt);
+            }
+          }
+        }
+        if (step === 1 && !events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('FOLLOWUP:'))) {
+          onDelta?.({ channel: 'reasoning', delta: 'thinking...' });
+          onDelta?.({ channel: 'text', delta: 'running tool' });
+          return {
+            text: 'Running read tool',
+            toolCalls: [{ callId: 'call-q-1', name: 'read_item', arguments: '{}' }],
+          };
+        }
+        return { text: 'Done.' };
+      },
+    },
+    tools: {
+      async execute() {
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-steer-1', prompt: 'STEER: check X too', mode: 'steer' });
+        await runner.enqueueInput({ sessionId: sid, requestId: 'req-follow-1', prompt: 'FOLLOWUP: next turn', mode: 'follow_up' });
+        return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] };
+      },
+    },
+  });
+  await runner.open();
+  policy.toolReplay.registerToolPolicy('read_item', { sideEffect: 'read' });
+
+  // 1. Run turn 1 -> streams deltas, injects steer before step 2, then auto-drains follow_up as turn 2!
+  const outcome = await runner.submitTurn({ sessionId: sid, requestId: 'req-main-1', prompt: 'Start main' });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.state.turn, 2);
+  assert.deepEqual(seenSteerPrompts, ['STEER: check X too']);
+  assert.deepEqual(runner.listQueue(sid), []);
+  assert.ok(deltas.some(d => d.channel === 'reasoning' && d.delta === 'thinking...'));
+
+  // 2. Cancel an actively running turn via cancelTurn().
+  const activePromise = runner.submitTurn({ sessionId: sid, requestId: 'req-cancel-1', prompt: 'cancel me' });
+  await cancelModelStarted;
+  const cancelRes = await runner.cancelTurn(sid, 'user_stop');
+  assert.equal(cancelRes.cancelled, true);
+  const activeOutcome = await activePromise;
+  assert.equal(activeOutcome.status, 'cancelled');
+  assert.equal(runner.getTurnState(sid)?.status, 'cancelled');
+
+  const readHandle = await sp.open(sid, 'read');
+  const allEvents = (await readHandle.read(0)).events;
+  await readHandle.close();
+  const lastEvent = allEvents[allEvents.length - 1];
+  assert.equal(lastEvent?.type, 'turn/end');
+  if (lastEvent?.type === 'turn/end') {
+    assert.equal(lastEvent.data.reason.kind, 'aborted');
+  }
+
+  unsubDelta();
   await runner.close();
   await approvals.close();
   await policy.close();

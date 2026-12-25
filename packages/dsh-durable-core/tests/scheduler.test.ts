@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { createDurableTaskScheduler, type DurableScheduledTask } from '../src/scheduler.ts';
+import { DurableStorageBackend } from '../src/storage-backend.ts';
+import { createTestSqliteHandle } from './sqlite-test-handle.ts';
+
+test('DurableTaskScheduler persists sleep, resume_turn, and waitForEvent across cold eviction and re-arms host alarm', async () => {
+  let fakeNow = 10_000;
+  const sql = createTestSqliteHandle();
+  const alarmCalls: Array<number | 'delete'> = [];
+  const alarmHandle = {
+    async setAlarm(time: number | Date) {
+      alarmCalls.push(typeof time === 'number' ? time : time.getTime());
+    },
+    async deleteAlarm() {
+      alarmCalls.push('delete');
+    },
+  };
+
+  const sid = SessionId('sched-s1');
+  let waitTaskId = '';
+
+  // Boot scheduler #1, schedule tasks, then close (simulating DO cold eviction).
+  {
+    const backend1 = new DurableStorageBackend(sql);
+    const sched1 = createDurableTaskScheduler({
+      backend: backend1,
+      alarm: alarmHandle,
+      now: () => fakeNow,
+    });
+    await sched1.open();
+
+    await sched1.scheduleResumeTurn(sid, 100);
+    // Deduplicates pending resume_turn for same session, keeping earliest wakeAt.
+    await sched1.scheduleResumeTurn(sid, 500);
+    assert.equal(sched1.listPending(sid).length, 1);
+
+    await sched1.scheduleSleep(sid, 50, { step: 'wake' });
+    const waitTask = await sched1.waitForEvent(sid, 'webhook:paid', { timeoutMs: 200 });
+    waitTaskId = waitTask.id;
+
+    // Earliest alarm should be sleep at 10_050.
+    assert.equal(alarmCalls[alarmCalls.length - 1], 10_050);
+
+    await sched1.close();
+    await backend1.close();
+  }
+
+  // Boot brand-new scheduler #2 on same SQLite DB (cold restart).
+  const firedTasks: DurableScheduledTask[] = [];
+  const backend2 = new DurableStorageBackend(sql);
+  const sched2 = createDurableTaskScheduler({
+    backend: backend2,
+    alarm: alarmHandle,
+    now: () => fakeNow,
+    onTaskDue(task) {
+      firedTasks.push(task);
+    },
+  });
+  await sched2.open();
+
+  // Advance to 10_060 -> sleep fires, host alarm re-armed to 10_100 (resume_turn).
+  fakeNow = 10_060;
+  const due1 = await sched2.processDueTasks();
+  assert.equal(due1.length, 1);
+  assert.equal(due1[0]?.kind, 'sleep');
+  assert.equal(alarmCalls[alarmCalls.length - 1], 10_100);
+
+  // Signal wait_for_event before timeout -> resolves with payload and keeps resume_turn alarm.
+  const signalled = await sched2.signalEvent(sid, 'webhook:paid', { txId: 'tx-99' });
+  assert.equal(signalled.length, 1);
+  assert.equal(sched2.getTask(waitTaskId)?.status, 'resolved');
+  assert.deepEqual(sched2.getTask(waitTaskId)?.payload, { txId: 'tx-99' });
+
+  // Advance to 10_120 -> resume_turn fires, no pending tasks remain -> deleteAlarm called.
+  fakeNow = 10_120;
+  const due2 = await sched2.processDueTasks();
+  assert.equal(due2.length, 1);
+  assert.equal(due2[0]?.kind, 'resume_turn');
+  assert.equal(alarmCalls[alarmCalls.length - 1], 'delete');
+
+  // Verify wait_for_event timeout transition when not signalled.
+  const timeoutWait = await sched2.waitForEvent(sid, 'external:never', { timeoutMs: 25 });
+  fakeNow += 30;
+  const due3 = await sched2.processDueTasks();
+  assert.equal(due3.length, 1);
+  assert.equal(sched2.getTask(timeoutWait.id)?.status, 'timed_out');
+
+  await sched2.close();
+  await backend2.close();
+  sql.close();
+});

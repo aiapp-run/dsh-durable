@@ -6,14 +6,38 @@ export const DEFAULT_WS_MAX_FRAME_BYTES = 65_536;
 
 export type DurableWsErrorCode = 'FRAME_TOO_LARGE' | 'INVALID_FRAME' | 'RESUME_FAILED';
 
+export type DurablePresenceStatus = 'viewing' | 'typing' | 'idle';
+
+export interface DurablePresenceClient {
+  readonly clientId: string;
+  readonly label?: string;
+  readonly status: DurablePresenceStatus;
+  readonly updatedAt: number;
+}
+
 export type DurableWsClientFrame =
   | { readonly type: 'ping' }
-  | { readonly type: 'session/resume'; readonly afterSeq: number };
+  | { readonly type: 'session/resume'; readonly afterSeq: number }
+  | {
+      readonly type: 'presence/set';
+      readonly clientId: string;
+      readonly label?: string;
+      readonly status?: DurablePresenceStatus;
+    };
 
 export type DurableWsServerFrame =
   | { readonly type: 'pong' }
   | { readonly type: 'session/event'; readonly sessionId: SessionId; readonly event: SessionEvent }
   | { readonly type: 'session/caught_up'; readonly sessionId: SessionId; readonly nextSeq: number }
+  | {
+      readonly type: 'session/delta';
+      readonly sessionId: SessionId;
+      readonly turn: number;
+      readonly step: number;
+      readonly channel: 'text' | 'reasoning';
+      readonly delta: string;
+    }
+  | { readonly type: 'presence/update'; readonly sessionId: SessionId; readonly clients: readonly DurablePresenceClient[] }
   | { readonly type: 'harness/event'; readonly event: DurableHarnessEvent }
   | { readonly type: 'error'; readonly code: DurableWsErrorCode; readonly message: string };
 
@@ -25,6 +49,9 @@ const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const utf8Encoder = new TextEncoder();
 
 const VALID_ERROR_CODES = new Set<string>(['FRAME_TOO_LARGE', 'INVALID_FRAME', 'RESUME_FAILED']);
+const VALID_PRESENCE_STATUSES = new Set<string>(['viewing', 'typing', 'idle']);
+const PRESENCE_MAX_STRING = 128;
+const PRESENCE_MAX_CLIENTS = 128;
 const VALID_HARNESS_EVENT_KINDS = new Set<string>([
   'request_admitted',
   'request_completed',
@@ -191,6 +218,28 @@ export function parseClientWsFrame(
     }
     return { ok: true, frame: { type: 'session/resume', afterSeq } };
   }
+  if (type === 'presence/set') {
+    const clientId = Reflect.get(json.record, 'clientId');
+    const label = Reflect.get(json.record, 'label');
+    const status = Reflect.get(json.record, 'status');
+    if (
+      !isNonEmptyString(clientId) ||
+      clientId.length > PRESENCE_MAX_STRING ||
+      (label !== undefined && (typeof label !== 'string' || label.length > PRESENCE_MAX_STRING)) ||
+      (status !== undefined && (typeof status !== 'string' || !VALID_PRESENCE_STATUSES.has(status)))
+    ) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid presence/set frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'presence/set',
+        clientId,
+        ...(label !== undefined ? { label } : {}),
+        ...(status !== undefined ? { status: status as DurablePresenceStatus } : {}),
+      },
+    };
+  }
   return { ok: false, code: 'INVALID_FRAME', message: 'Unknown client WebSocket frame type' };
 }
 
@@ -251,6 +300,76 @@ export function parseServerWsFrame(
         type: 'session/caught_up',
         sessionId: sessionId as SessionId,
         nextSeq,
+      },
+    };
+  }
+
+  if (type === 'session/delta') {
+    const sessionId = Reflect.get(json.record, 'sessionId');
+    const turn = Reflect.get(json.record, 'turn');
+    const step = Reflect.get(json.record, 'step');
+    const channel = Reflect.get(json.record, 'channel');
+    const delta = Reflect.get(json.record, 'delta');
+    if (
+      !isNonEmptyString(sessionId) ||
+      !isNonNegativeSafeInt(turn) ||
+      !isNonNegativeSafeInt(step) ||
+      (channel !== 'text' && channel !== 'reasoning') ||
+      typeof delta !== 'string'
+    ) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid session/delta frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'session/delta',
+        sessionId: sessionId as SessionId,
+        turn,
+        step,
+        channel,
+        delta,
+      },
+    };
+  }
+
+  if (type === 'presence/update') {
+    const sessionId = Reflect.get(json.record, 'sessionId');
+    const clientsRaw = Reflect.get(json.record, 'clients');
+    if (!isNonEmptyString(sessionId) || !Array.isArray(clientsRaw) || clientsRaw.length > PRESENCE_MAX_CLIENTS) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid presence/update frame' };
+    }
+    const clients: DurablePresenceClient[] = [];
+    for (const item of clientsRaw) {
+      if (!isPlainRecord(item)) {
+        return { ok: false, code: 'INVALID_FRAME', message: 'Invalid client entry in presence/update' };
+      }
+      const clientId = Reflect.get(item, 'clientId');
+      const label = Reflect.get(item, 'label');
+      const status = Reflect.get(item, 'status');
+      const updatedAt = Reflect.get(item, 'updatedAt');
+      if (
+        !isNonEmptyString(clientId) ||
+        clientId.length > PRESENCE_MAX_STRING ||
+        (label !== undefined && (typeof label !== 'string' || label.length > PRESENCE_MAX_STRING)) ||
+        typeof status !== 'string' ||
+        !VALID_PRESENCE_STATUSES.has(status) ||
+        !isNonNegativeSafeInt(updatedAt)
+      ) {
+        return { ok: false, code: 'INVALID_FRAME', message: 'Invalid client entry in presence/update' };
+      }
+      clients.push({
+        clientId,
+        ...(label !== undefined ? { label } : {}),
+        status: status as DurablePresenceStatus,
+        updatedAt,
+      });
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'presence/update',
+        sessionId: sessionId as SessionId,
+        clients,
       },
     };
   }

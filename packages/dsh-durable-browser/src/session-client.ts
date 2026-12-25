@@ -2,12 +2,15 @@ import type { DurableHarnessEvent } from '@aiapp-dsh/dsh-durable-core/harness';
 import {
   DEFAULT_WS_MAX_FRAME_BYTES,
   parseServerWsFrame,
+  type DurablePresenceClient,
+  type DurablePresenceStatus,
   type DurableWsClientFrame,
   type DurableWsErrorCode,
   type DurableWsServerFrame,
 } from '@aiapp-dsh/dsh-durable-core/ws-protocol';
 
 type SessionEventFrame = Extract<DurableWsServerFrame, { readonly type: 'session/event' }>;
+type SessionDeltaFrame = Extract<DurableWsServerFrame, { readonly type: 'session/delta' }>;
 type SessionId = SessionEventFrame['sessionId'];
 type SessionEvent = SessionEventFrame['event'];
 
@@ -34,6 +37,8 @@ export interface DurableSessionClientOptions {
   readonly heartbeatIntervalMs?: number;
   readonly heartbeatTimeoutMs?: number;
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
+  readonly onDelta?: (delta: SessionDeltaFrame) => void;
+  readonly onPresence?: (clients: readonly DurablePresenceClient[], sessionId: SessionId) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId: SessionId) => void;
   readonly onHarnessEvent?: (event: DurableHarnessEvent) => void;
   readonly onStateChange?: (state: DurableSessionClientState) => void;
@@ -45,6 +50,7 @@ export interface DurableSessionClient {
   readonly nextSeq: number;
   sendPing(): boolean;
   requestResume(afterSeq?: number): boolean;
+  setPresence(clientId: string, options?: { readonly label?: string; readonly status?: DurablePresenceStatus }): boolean;
   close(): void;
 }
 
@@ -305,6 +311,22 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
           }
           break;
         }
+        case 'session/delta': {
+          try {
+            options.onDelta?.(parsed.frame);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+        case 'presence/update': {
+          try {
+            options.onPresence?.(parsed.frame.clients, parsed.frame.sessionId);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
         case 'harness/event': {
           try {
             options.onHarnessEvent?.(parsed.frame.event);
@@ -371,6 +393,17 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
         nextSeq = targetSeq;
       }
       return sent;
+    },
+    setPresence(clientId: string, presenceOptions?: { readonly label?: string; readonly status?: DurablePresenceStatus }) {
+      if (typeof clientId !== 'string' || clientId.length === 0) {
+        throw new TypeError('setPresence requires a non-empty clientId');
+      }
+      return sendFrame({
+        type: 'presence/set',
+        clientId,
+        ...(presenceOptions?.label !== undefined ? { label: presenceOptions.label } : {}),
+        ...(presenceOptions?.status !== undefined ? { status: presenceOptions.status } : {}),
+      });
     },
     close() {
       if (closed) return;

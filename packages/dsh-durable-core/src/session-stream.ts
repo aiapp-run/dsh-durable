@@ -10,11 +10,24 @@ export interface SessionEventSubscriberOptions {
 
 export type GlobalSessionEventListener = (sessionId: SessionId, events: readonly SessionEvent[]) => void;
 
+export interface SessionDeltaEvent {
+  readonly sessionId: SessionId;
+  readonly turn: number;
+  readonly step: number;
+  readonly channel: 'text' | 'reasoning';
+  readonly delta: string;
+}
+
+export type SessionDeltaListener = (delta: SessionDeltaEvent) => void;
+
 export interface SessionEventStream {
   publish(sessionId: SessionId, events: readonly SessionEvent[]): void;
   appendAndPublish(handle: SessionHandle, events: readonly SessionEvent[]): Promise<void>;
   subscribeWithCatchUp(sessionId: SessionId, options: SessionEventSubscriberOptions): Promise<() => void>;
   subscribeAll(listener: GlobalSessionEventListener): () => void;
+  publishDelta(delta: SessionDeltaEvent): void;
+  subscribeDeltas(sessionId: SessionId, listener: SessionDeltaListener): () => void;
+  subscribeAllDeltas(listener: SessionDeltaListener): () => void;
 }
 
 interface SubscriberEntry {
@@ -42,6 +55,8 @@ function deliverSafely(entry: SubscriberEntry, event: SessionEvent): void {
 export function createSessionEventStream(sessionPersistence: SessionPersistence): SessionEventStream {
   const subscribersBySession = new Map<SessionId, Set<SubscriberEntry>>();
   const globalListeners = new Set<GlobalSessionEventListener>();
+  const deltaListenersBySession = new Map<SessionId, Set<SessionDeltaListener>>();
+  const globalDeltaListeners = new Set<SessionDeltaListener>();
 
   const removeEntry = (sessionId: SessionId, entry: SubscriberEntry): void => {
     entry.unsubscribed = true;
@@ -92,6 +107,50 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       globalListeners.add(listener);
       return () => {
         globalListeners.delete(listener);
+      };
+    },
+
+    publishDelta(delta: SessionDeltaEvent): void {
+      const set = deltaListenersBySession.get(delta.sessionId);
+      if (set && set.size > 0) {
+        for (const listener of [...set]) {
+          try {
+            listener(delta);
+          } catch {
+            // Isolate delta subscriber faults.
+          }
+        }
+      }
+      for (const listener of [...globalDeltaListeners]) {
+        try {
+          listener(delta);
+        } catch {
+          // Isolate global delta listener faults.
+        }
+      }
+    },
+
+    subscribeDeltas(sessionId: SessionId, listener: SessionDeltaListener): () => void {
+      let set = deltaListenersBySession.get(sessionId);
+      if (!set) {
+        set = new Set();
+        deltaListenersBySession.set(sessionId, set);
+      }
+      set.add(listener);
+      return () => {
+        const current = deltaListenersBySession.get(sessionId);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) {
+          deltaListenersBySession.delete(sessionId);
+        }
+      };
+    },
+
+    subscribeAllDeltas(listener: SessionDeltaListener): () => void {
+      globalDeltaListeners.add(listener);
+      return () => {
+        globalDeltaListeners.delete(listener);
       };
     },
 

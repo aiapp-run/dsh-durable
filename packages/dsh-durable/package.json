@@ -25,6 +25,10 @@
       "types": "./dist/turn-runner.d.ts",
       "default": "./dist/turn-runner.js"
     },
+    "./scheduler": {
+      "types": "./dist/scheduler.d.ts",
+      "default": "./dist/scheduler.js"
+    },
     "./session-stream": {
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"

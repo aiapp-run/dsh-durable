@@ -4,6 +4,7 @@ import * as rootPkg from '@aiapp-dsh/dsh-durable';
 import * as corePkg from '@aiapp-dsh/dsh-durable/core';
 import * as harnessPkg from '@aiapp-dsh/dsh-durable/harness';
 import * as turnRunnerPkg from '@aiapp-dsh/dsh-durable/turn-runner';
+import * as schedulerPkg from '@aiapp-dsh/dsh-durable/scheduler';
 import * as sessionStreamPkg from '@aiapp-dsh/dsh-durable/session-stream';
 import * as wsProtocolPkg from '@aiapp-dsh/dsh-durable/ws-protocol';
 import * as controlPlanePkg from '@aiapp-dsh/dsh-durable/control-plane';
@@ -14,6 +15,7 @@ import * as distRoot from '../dist/index.js';
 import * as distCore from '../dist/core.js';
 import * as distHarness from '../dist/harness.js';
 import * as distTurnRunner from '../dist/turn-runner.js';
+import * as distScheduler from '../dist/scheduler.js';
 import * as distSessionStream from '../dist/session-stream.js';
 import * as distWsProtocol from '../dist/ws-protocol.js';
 import * as distControlPlane from '../dist/control-plane.js';
@@ -38,6 +40,10 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
 
   for (const mod of [turnRunnerPkg, distTurnRunner]) {
     assert.equal(typeof mod.createDurableTurnRunner, 'function');
+  }
+
+  for (const mod of [schedulerPkg, distScheduler]) {
+    assert.equal(typeof mod.createDurableTaskScheduler, 'function');
   }
 
   for (const mod of [sessionStreamPkg, distSessionStream]) {

@@ -175,6 +175,20 @@ test('createNodeDurableHttpServer enforces fail-closed authorize and executes tu
     assert.equal(turnRes.status, 200);
     const stateRes = await fetch(`${url}/sessions/node-turn-s1/turn`, { headers: { 'x-token': 'ok' } });
     assert.equal(((await stateRes.json()) as { turn: { status: string } }).turn.status, 'completed');
+
+    // Queue & scheduler endpoints over Node HTTP.
+    const qRes = await fetch(`${url}/sessions/node-turn-s1/queue`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ requestId: 'req-nq-1', prompt: 'queued', mode: 'follow_up' }),
+    });
+    assert.equal(qRes.status, 201);
+    const sigRes = await fetch(`${url}/sessions/node-turn-s1/events/signal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ eventKey: 'k1', payload: { ok: true } }),
+    });
+    assert.equal(sigRes.status, 200);
   } finally {
     await httpServer.close();
     await runtime.shutdown();

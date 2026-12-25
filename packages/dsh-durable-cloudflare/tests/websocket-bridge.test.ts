@@ -415,3 +415,50 @@ test('createHibernatableSessionBridge serializes concurrent session/resume calls
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('createHibernatableSessionBridge broadcasts session/delta and presence/update across attach and close', async () => {
+  const sql = createTestSql();
+  const ctx = new Context();
+  const persistence = new DurableSessionPersistence(ctx, sql);
+  const sid = 'ws-presence-1' as SessionId;
+  const h = await persistence.create({ version: 4, id: sid, createdAt: 1000, isSeeded: false });
+  await h.close();
+
+  const hub = createFakeDoSocketHub();
+  const s1 = hub.addSocket();
+  const s2 = hub.addSocket();
+  const bridge = createHibernatableSessionBridge({
+    state: hub.state,
+    sessionPersistence: persistence,
+  });
+
+  await bridge.attachSocket(s1.ws, sid, 0);
+  await bridge.attachSocket(s2.ws, sid, 0);
+  s1.sent.length = 0;
+  s2.sent.length = 0;
+
+  bridge.broadcastSessionDelta({ sessionId: sid, turn: 1, step: 1, channel: 'text', delta: 'hello' });
+  assert.deepEqual(s1.sent[0], {
+    type: 'session/delta',
+    sessionId: sid,
+    turn: 1,
+    step: 1,
+    channel: 'text',
+    delta: 'hello',
+  });
+
+  await bridge.handleWebSocketMessage(s1.ws, JSON.stringify({ type: 'presence/set', clientId: 'c1', label: 'Alice', status: 'typing' }));
+  await bridge.handleWebSocketMessage(s2.ws, JSON.stringify({ type: 'presence/set', clientId: 'c2', label: 'Bob', status: 'viewing' }));
+  const lastS1 = s1.sent[s1.sent.length - 1] as { type: string; clients: Array<{ clientId: string }> };
+  assert.equal(lastS1.type, 'presence/update');
+  assert.deepEqual(lastS1.clients.map(c => c.clientId), ['c1', 'c2']);
+
+  bridge.handleWebSocketClose(s2.ws);
+  const afterClose = s1.sent[s1.sent.length - 1] as { type: string; clients: Array<{ clientId: string }> };
+  assert.equal(afterClose.type, 'presence/update');
+  assert.deepEqual(afterClose.clients.map(c => c.clientId), ['c1']);
+
+  bridge.dispose();
+  await ctx.fiber.dispose();
+  sql.close();
+});

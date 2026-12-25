@@ -166,3 +166,49 @@ test('createDshDurableObjectController supports retryable lazy boot, custom rout
   await controller.hibernate();
   sql.close();
 });
+
+test('createDshDurableObjectController wakes cold-evicted scheduled tasks via alarm()', async () => {
+  const sql = createTestSql();
+  const kvMap = new Map<string, unknown>();
+  const storage = {
+    sql: sql.sql,
+    transactionSync: sql.transactionSync,
+    sync: sql.sync,
+    get: async (k: string) => kvMap.get(k),
+    put: async (k: string, v: unknown) => {
+      kvMap.set(k, v);
+    },
+    delete: async (k: string) => kvMap.delete(k),
+    list: async () => new Map<string, unknown>(),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  } as unknown as DurableObjectStorage;
+
+  const firedTasks: string[] = [];
+  const makeController = () =>
+    createDshDurableObjectController({
+      state: {
+        blockConcurrencyWhile: fn => fn(),
+        waitUntil: () => {},
+      },
+      storage,
+      onScheduledTaskDue(task) {
+        firedTasks.push(task.id);
+      },
+    });
+
+  const c1 = makeController();
+  const rt1 = await c1.getRuntime();
+  const task = await rt1.scheduler.scheduleSleep('cold-sess' as never, 0, { hello: 'world' });
+  await c1.hibernate();
+
+  // Simulate cold eviction with a brand-new controller instance on the same SQLite DB.
+  const c2 = makeController();
+  await c2.alarm();
+  assert.deepEqual(firedTasks, [task.id]);
+  const rt2 = await c2.getRuntime();
+  assert.equal(rt2.scheduler.getTask(task.id)?.status, 'resolved');
+
+  await c2.hibernate();
+  sql.close();
+});

@@ -7,6 +7,7 @@ import {
 } from '@deepseek-ai/dsh-session-persistence';
 import { UnknownToolCallError, type DurablePolicyRuntime } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
+import type { DurableTaskScheduler } from './scheduler.ts';
 import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
 import { NoResumableTurnError, TurnAlreadyActiveError, type DurableTurnRunner } from './turn-runner.ts';
 
@@ -35,7 +36,11 @@ export interface ControlPlaneDeps {
   readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
   readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
   readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
-  readonly turns?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
+  readonly turns?: Pick<
+    DurableTurnRunner,
+    'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
+  >;
+  readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
   readonly now?: () => number;
 }
 
@@ -82,7 +87,7 @@ export async function dispatchControlPlaneRequest(
   deps: ControlPlaneDeps,
   req: ControlPlaneRequest,
 ): Promise<ControlPlaneJsonResponse> {
-  const { sessionPersistence, durableHarness, approvals, policy, turns } = deps;
+  const { sessionPersistence, durableHarness, approvals, policy, turns, scheduler } = deps;
   const now = deps.now ?? (() => Date.now());
   const segments = req.pathname.split('/').filter(Boolean);
   const method = req.method.toUpperCase();
@@ -327,6 +332,93 @@ export async function dispatchControlPlaneRequest(
         }
         throw error;
       }
+    }
+
+    if (segments.length === 4 && segments[2] === 'turns' && segments[3] === 'cancel') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (turns === undefined) return { status: 501, body: { error: 'turns_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const reasonRaw = Reflect.get(body.value, 'reason');
+      if (reasonRaw !== undefined && typeof reasonRaw !== 'string') {
+        return { status: 400, body: { error: 'invalid_reason' } };
+      }
+      const res = await turns.cancelTurn(sessionId, reasonRaw);
+      return { status: 200, body: res };
+    }
+
+    if (segments.length === 3 && segments[2] === 'queue') {
+      if (turns === undefined) return { status: 501, body: { error: 'turns_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      if (method === 'GET') {
+        return { status: 200, body: { queue: turns.listQueue(sessionId) } };
+      }
+      if (method === 'POST') {
+        const body = await req.readJsonBody();
+        if (!body.ok) return { status: body.status, body: { error: body.error } };
+        const requestIdRaw = Reflect.get(body.value, 'requestId');
+        const promptRaw = Reflect.get(body.value, 'prompt');
+        const modeRaw = Reflect.get(body.value, 'mode');
+        if (typeof requestIdRaw !== 'string' || requestIdRaw.length === 0) {
+          return { status: 400, body: { error: 'invalid_request_id' } };
+        }
+        if (typeof promptRaw !== 'string' || promptRaw.length === 0) {
+          return { status: 400, body: { error: 'invalid_prompt' } };
+        }
+        if (modeRaw !== undefined && modeRaw !== 'follow_up' && modeRaw !== 'steer') {
+          return { status: 400, body: { error: 'invalid_mode' } };
+        }
+        try {
+          const item = await turns.enqueueInput({
+            sessionId,
+            requestId: requestIdRaw,
+            prompt: promptRaw,
+            ...(modeRaw !== undefined ? { mode: modeRaw } : {}),
+          });
+          return { status: 201, body: { item } };
+        } catch (error) {
+          if (error instanceof RangeError) {
+            return { status: 409, body: { error: error.message } };
+          }
+          throw error;
+        }
+      }
+      return { status: 405, body: { error: 'method_not_allowed' } };
+    }
+
+    if (segments.length === 4 && segments[2] === 'events' && segments[3] === 'signal') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (scheduler === undefined) return { status: 501, body: { error: 'scheduler_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const eventKeyRaw = Reflect.get(body.value, 'eventKey');
+      if (typeof eventKeyRaw !== 'string' || eventKeyRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_event_key' } };
+      }
+      const payloadRaw = Reflect.get(body.value, 'payload');
+      const tasks = await scheduler.signalEvent(sessionId, eventKeyRaw, payloadRaw);
+      return { status: 200, body: { resolvedCount: tasks.length, tasks } };
+    }
+
+    if (segments.length === 3 && segments[2] === 'tasks') {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (scheduler === undefined) return { status: 501, body: { error: 'scheduler_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      return { status: 200, body: { tasks: scheduler.listTasks(sessionId) } };
     }
   }
 

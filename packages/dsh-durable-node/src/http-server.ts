@@ -9,6 +9,7 @@ import {
   type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
   type DurablePolicyRuntime,
+  type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnRunner,
   type SessionEventStream,
@@ -21,7 +22,11 @@ export interface NodeDurableHttpServerOptions {
   readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'> & {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
-    readonly turnRunner?: Pick<DurableTurnRunner, 'submitTurn' | 'resumeTurn' | 'getTurnState'>;
+    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
+    readonly turnRunner?: Pick<
+      DurableTurnRunner,
+      'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
+    >;
   };
   readonly maxBodyBytes?: number;
   readonly authorize?: (req: IncomingMessage, url: URL) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
@@ -140,7 +145,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
     throw new RangeError(`sseHeartbeatMs must be a positive safe integer, got ${String(sseHeartbeatMs)}`);
   }
 
-  const { sessionPersistence, durableHarness, approvals, policy, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, approvals, policy, scheduler, turnRunner } = options.runtime;
   const activeSse = new Set<{ readonly controller: AbortController; readonly res: ServerResponse }>();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -202,6 +207,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       });
 
       let unsubscribe: (() => void) | undefined;
+      let unsubscribeDeltas: (() => void) | undefined;
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
       const cleanup = (): void => {
         if (heartbeatTimer !== undefined) {
@@ -213,6 +219,8 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         }
         unsubscribe?.();
         unsubscribe = undefined;
+        unsubscribeDeltas?.();
+        unsubscribeDeltas = undefined;
         activeSse.delete(sseEntry);
         if (!res.writableEnded) {
           res.end();
@@ -245,6 +253,9 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       controller.signal.addEventListener('abort', cleanup, { once: true });
 
       try {
+        unsubscribeDeltas = durableHarness.events.subscribeDeltas(sessionId, delta => {
+          writeSse('session/delta', delta);
+        });
         unsubscribe = await durableHarness.events.subscribeWithCatchUp(sessionId, {
           afterSeq,
           signal: controller.signal,
@@ -277,6 +288,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         durableHarness,
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
+        ...(scheduler !== undefined ? { scheduler } : {}),
         ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {

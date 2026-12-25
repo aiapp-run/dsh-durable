@@ -22,6 +22,7 @@ export interface DshDurableObjectController {
   getRuntime(): Promise<DshDurableObjectRuntime>;
   fetch(request: Request): Promise<Response>;
   webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(ws: CfWebSocket): Promise<void>;
   alarm(): Promise<void>;
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
@@ -92,9 +93,15 @@ export function createDshDurableObjectController(
       await runtime.websocketBridge?.handleWebSocketMessage(ws, message);
     },
 
+    async webSocketClose(ws: CfWebSocket): Promise<void> {
+      const { runtime } = await boot();
+      runtime.websocketBridge?.handleWebSocketClose(ws);
+    },
+
     async alarm(): Promise<void> {
       const { runtime } = await boot();
       runtime.harness.onAlarm();
+      await runtime.scheduler.processDueTasks();
     },
 
     async hibernate(hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> {

@@ -8,6 +8,7 @@ import {
   DurableSessionPersistence,
   DurableStorageBackend,
   createDurableHarness,
+  createDurableTaskScheduler,
   createDurableToolApprovalLedger,
   createDurableTurnRunner,
   dispatchControlPlaneRequest,
@@ -56,12 +57,15 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
   const approvals = createDurableToolApprovalLedger(backend);
   await approvals.open();
   const durableHarness = createDurableHarness({ sessionPersistence, policy, approvals });
+  const scheduler = createDurableTaskScheduler({ backend });
+  await scheduler.open();
   const turns = createDurableTurnRunner({
     backend,
     sessionPersistence,
     durableHarness,
     policy,
     approvals,
+    scheduler,
     model: {
       async generateStep() {
         return { text: 'control-plane reply' };
@@ -82,7 +86,7 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
     query: Record<string, string | undefined> = {},
   ) =>
     dispatchControlPlaneRequest(
-      { sessionPersistence, durableHarness, approvals, policy, turns, now: () => 5000 },
+      { sessionPersistence, durableHarness, approvals, policy, turns, scheduler, now: () => 5000 },
       {
         method,
         pathname,
@@ -174,8 +178,34 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
   assert.equal(turnStatus.status, 200);
   assert.equal((turnStatus.body as { turn: { status: string } }).turn.status, 'completed');
   assert.equal((await call('POST', '/sessions/cp-turn-1/turns/resume')).status, 404);
+  assert.deepEqual(await call('POST', '/sessions/cp-turn-1/turns/cancel', { reason: 'done' }), {
+    status: 200,
+    body: { cancelled: false },
+  });
+
+  const qPost = await call('POST', '/sessions/cp-turn-1/queue', {
+    requestId: 'req-q-1',
+    prompt: 'queued prompt',
+    mode: 'follow_up',
+  });
+  assert.equal(qPost.status, 201);
+  const qGet = await call('GET', '/sessions/cp-turn-1/queue');
+  assert.equal(qGet.status, 200);
+  assert.equal((qGet.body as { queue: unknown[] }).queue.length, 1);
+
+  await scheduler.waitForEvent(SessionId('cp-turn-1'), 'webhook:done', { timeoutMs: 500 });
+  const sigRes = await call('POST', '/sessions/cp-turn-1/events/signal', {
+    eventKey: 'webhook:done',
+    payload: { ok: true },
+  });
+  assert.equal(sigRes.status, 200);
+  assert.equal((sigRes.body as { resolvedCount: number }).resolvedCount, 1);
+  const tasksRes = await call('GET', '/sessions/cp-turn-1/tasks');
+  assert.equal(tasksRes.status, 200);
+  assert.equal((tasksRes.body as { tasks: unknown[] }).tasks.length, 1);
 
   await turns.close();
+  await scheduler.close();
   await approvals.close();
   await policy.close();
   await backend.close();

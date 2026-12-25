@@ -5,7 +5,10 @@ import {
   parseClientWsFrame,
   type DurableHarness,
   type DurableHarnessEvent,
+  type DurablePresenceClient,
+  type DurablePresenceStatus,
   type DurableWsServerFrame,
+  type SessionDeltaEvent,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
@@ -17,21 +20,24 @@ export interface HibernatableSessionAttachment {
   readonly v: 1;
   readonly sessionId: SessionId;
   readonly lastSentSeq: number;
+  readonly presence?: DurablePresenceClient;
 }
 
 export interface HibernatableSessionBridgeOptions {
   readonly state: Pick<DurableObjectState, 'acceptWebSocket' | 'getWebSockets'>;
   readonly sessionPersistence: SessionPersistence;
   readonly durableHarness?: Pick<DurableHarness, 'subscribe'>;
-  readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll'>;
+  readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll' | 'subscribeAllDeltas'>;
   readonly maxFrameBytes?: number;
 }
 
 export interface HibernatableSessionBridge {
   attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq?: number): Promise<{ readonly nextSeq: number }>;
   broadcastSessionEvents(sessionId: SessionId, events: readonly SessionEvent[]): number;
+  broadcastSessionDelta(delta: SessionDeltaEvent): number;
   broadcastHarnessEvent(event: DurableHarnessEvent): number;
   handleWebSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void>;
+  handleWebSocketClose(ws: WebSocket): void;
   dispose(): void;
 }
 
@@ -45,6 +51,31 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return false;
   }
   return true;
+}
+
+function parsePresence(raw: unknown): DurablePresenceClient | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const clientId = Reflect.get(raw, 'clientId');
+  const label = Reflect.get(raw, 'label');
+  const status = Reflect.get(raw, 'status');
+  const updatedAt = Reflect.get(raw, 'updatedAt');
+  if (
+    typeof clientId !== 'string' ||
+    clientId.length === 0 ||
+    (label !== undefined && typeof label !== 'string') ||
+    (status !== 'viewing' && status !== 'typing' && status !== 'idle') ||
+    typeof updatedAt !== 'number' ||
+    !Number.isSafeInteger(updatedAt) ||
+    updatedAt < 0
+  ) {
+    return undefined;
+  }
+  return {
+    clientId,
+    ...(label !== undefined ? { label } : {}),
+    status: status as DurablePresenceStatus,
+    updatedAt,
+  };
 }
 
 function parseAttachment(raw: unknown): HibernatableSessionAttachment | undefined {
@@ -62,10 +93,12 @@ function parseAttachment(raw: unknown): HibernatableSessionAttachment | undefine
   ) {
     return undefined;
   }
+  const presence = parsePresence(Reflect.get(raw, 'presence'));
   return {
     v: 1,
     sessionId: sessionId as SessionId,
     lastSentSeq,
+    ...(presence !== undefined ? { presence } : {}),
   };
 }
 
@@ -168,7 +201,13 @@ export function createHibernatableSessionBridge(
           lastSentSeq = event.seq;
         }
       }
-      ws.serializeAttachment({ v: 1, sessionId, lastSentSeq } satisfies HibernatableSessionAttachment);
+      const existingAttachment = parseAttachment(ws.deserializeAttachment());
+      ws.serializeAttachment({
+        v: 1,
+        sessionId,
+        lastSentSeq,
+        ...(existingAttachment?.presence !== undefined ? { presence: existingAttachment.presence } : {}),
+      } satisfies HibernatableSessionAttachment);
       const nextSeq = lastSentSeq + 1;
       if (!sendFailed) {
         trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
@@ -210,7 +249,12 @@ export function createHibernatableSessionBridge(
         sentToSocket = true;
       }
       if (lastSeq !== attachment.lastSentSeq) {
-        ws.serializeAttachment({ v: 1, sessionId, lastSentSeq: lastSeq } satisfies HibernatableSessionAttachment);
+        ws.serializeAttachment({
+          v: 1,
+          sessionId,
+          lastSentSeq: lastSeq,
+          ...(attachment.presence !== undefined ? { presence: attachment.presence } : {}),
+        } satisfies HibernatableSessionAttachment);
       }
       if (sentToSocket) {
         deliveredSockets += 1;
@@ -242,6 +286,50 @@ export function createHibernatableSessionBridge(
     return deliveredSockets;
   };
 
+  const broadcastSessionDelta = (delta: SessionDeltaEvent): number => {
+    const sockets = options.state.getWebSockets(sessionTag(delta.sessionId));
+    let deliveredSockets = 0;
+    const frame: DurableWsServerFrame = {
+      type: 'session/delta',
+      sessionId: delta.sessionId,
+      turn: delta.turn,
+      step: delta.step,
+      channel: delta.channel,
+      delta: delta.delta,
+    };
+    for (const ws of sockets) {
+      if (trySendJson(ws, frame)) {
+        deliveredSockets += 1;
+      }
+    }
+    return deliveredSockets;
+  };
+
+  const broadcastPresence = (sessionId: SessionId, excludeWs?: WebSocket): number => {
+    const sockets = options.state.getWebSockets(sessionTag(sessionId));
+    const clientsById = new Map<string, DurablePresenceClient>();
+    for (const sock of sockets) {
+      if (sock === excludeWs) continue;
+      const att = parseAttachment(sock.deserializeAttachment());
+      if (att !== undefined && att.sessionId === sessionId && att.presence !== undefined) {
+        clientsById.set(att.presence.clientId, att.presence);
+      }
+    }
+    const frame: DurableWsServerFrame = {
+      type: 'presence/update',
+      sessionId,
+      clients: [...clientsById.values()],
+    };
+    let deliveredSockets = 0;
+    for (const sock of sockets) {
+      if (sock === excludeWs) continue;
+      if (trySendJson(sock, frame)) {
+        deliveredSockets += 1;
+      }
+    }
+    return deliveredSockets;
+  };
+
   const unsubscribeHarness = options.durableHarness
     ? options.durableHarness.subscribe(event => {
         broadcastHarnessEvent(event);
@@ -251,6 +339,12 @@ export function createHibernatableSessionBridge(
   const unsubscribeStream = options.sessionStream
     ? options.sessionStream.subscribeAll((sessionId, events) => {
         broadcastSessionEvents(sessionId, events);
+      })
+    : undefined;
+
+  const unsubscribeDeltas = options.sessionStream
+    ? options.sessionStream.subscribeAllDeltas(delta => {
+        broadcastSessionDelta(delta);
       })
     : undefined;
 
@@ -280,6 +374,8 @@ export function createHibernatableSessionBridge(
 
     broadcastSessionEvents,
 
+    broadcastSessionDelta,
+
     broadcastHarnessEvent,
 
     async handleWebSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -304,6 +400,22 @@ export function createHibernatableSessionBridge(
         });
         return;
       }
+
+      if (parsed.frame.type === 'presence/set') {
+        const presence: DurablePresenceClient = {
+          clientId: parsed.frame.clientId,
+          ...(parsed.frame.label !== undefined ? { label: parsed.frame.label } : {}),
+          status: parsed.frame.status ?? 'viewing',
+          updatedAt: Date.now(),
+        };
+        ws.serializeAttachment({
+          ...attachment,
+          presence,
+        } satisfies HibernatableSessionAttachment);
+        broadcastPresence(attachment.sessionId);
+        return;
+      }
+
       const afterSeq = parsed.frame.afterSeq;
       try {
         await enqueueReplay(ws, () => replayToSocket(ws, attachment.sessionId, afterSeq));
@@ -316,9 +428,17 @@ export function createHibernatableSessionBridge(
       }
     },
 
+    handleWebSocketClose(ws: WebSocket): void {
+      const attachment = parseAttachment(ws.deserializeAttachment());
+      if (attachment !== undefined && attachment.presence !== undefined) {
+        broadcastPresence(attachment.sessionId, ws);
+      }
+    },
+
     dispose(): void {
       unsubscribeHarness?.();
       unsubscribeStream?.();
+      unsubscribeDeltas?.();
     },
   };
 }
