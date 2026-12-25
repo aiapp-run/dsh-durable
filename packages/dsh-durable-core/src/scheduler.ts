@@ -945,7 +945,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
             }
           }
         }
-        if (fired.length > 0 || hasPendingAlarm) {
+        if (fired.length > 0 || terminalFiredIds.size > 0 || hasPendingAlarm) {
           await syncHostAlarm();
         }
         if (terminalFiredIds.size > 0) {

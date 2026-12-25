@@ -357,3 +357,51 @@ test('DurableTaskScheduler executes interval and cron recurring tasks across col
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('processDueTasks auto-cancels unschedulable cron task and clears host alarm via deleteAlarm', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const unitName = 'dsh_durable_scheduler';
+  const alarmOps: Array<number | 'delete'> = [];
+  sql.sql.exec('INSERT INTO dsh_storage_units(name, version, global_value) VALUES(?, 1, NULL)', unitName);
+  sql.sql.exec(
+    'INSERT INTO dsh_storage_records(unit, tab, key, value) VALUES(?, ?, ?, ?)',
+    unitName,
+    'tasks',
+    'bad-cron-1',
+    JSON.stringify({
+      id: 'bad-cron-1',
+      kind: 'cron',
+      sessionId: 's-bad-cron',
+      status: 'pending',
+      wakeAt: 1000,
+      cron: '0 0 31 2 *',
+      runCount: 0,
+      createdAt: 500,
+      updatedAt: 500,
+    }),
+  );
+
+  const scheduler = createDurableTaskScheduler({
+    backend,
+    unitName,
+    now: () => 2000,
+    alarm: {
+      async setAlarm(time) {
+        alarmOps.push(typeof time === 'number' ? time : time.getTime());
+      },
+      async deleteAlarm() {
+        alarmOps.push('delete');
+      },
+    },
+  });
+  await scheduler.open();
+  const fired = await scheduler.processDueTasks();
+  assert.equal(fired.length, 0);
+  assert.equal(scheduler.getTask('bad-cron-1')?.status, 'cancelled');
+  assert.deepEqual(alarmOps, ['delete']);
+
+  await scheduler.close();
+  await backend.close();
+  sql.close();
+});
