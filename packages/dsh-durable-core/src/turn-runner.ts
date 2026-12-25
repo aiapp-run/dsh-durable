@@ -14,7 +14,7 @@ import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 
 type JsonValue = Exclude<ToolExecutionResult['value'], undefined>;
 import { compactOpenSessionHandle, computeActiveSurfaceSeqs } from './compaction.ts';
-import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
+import type { DurableToolReplayPolicy, DurableToolSideEffect, DurableWorkingSetStats } from './contracts.ts';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
 import type { DurableEntityStore, DurableEntityTx } from './entities.ts';
 import type { DurableHarness } from './harness.ts';
@@ -22,6 +22,7 @@ import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 import type { DurableScheduleClock } from './schedule-clock.ts';
 import type { DurableTaskScheduler } from './scheduler.ts';
+import { isIndexedDurableStorageBackend } from './storage-backend.ts';
 import type {
   DurableToolApprovalLedger,
   ToolApprovalRequest,
@@ -282,6 +283,7 @@ export interface DurableTurnRunner {
   pruneHistory(): Promise<number>;
   purgeSession(sessionId: SessionId): Promise<void>;
   getTurnState(sessionId: SessionId): DurableTurnState | undefined;
+  getWorkingSetStats(): DurableWorkingSetStats;
   close(): Promise<void>;
 }
 
@@ -872,10 +874,27 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     return unit;
   };
 
+  const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+
+  const isTerminalTurnStatus = (status: DurableTurnStatus): boolean =>
+    status === 'completed' || status === 'failed' || status === 'cancelled';
+
+  const readStoredRecord = (sessionId: SessionId): StoredTurnRecord | undefined => {
+    const active = records.get(sessionId);
+    if (active !== undefined) return active;
+    if (indexedBackend === undefined) return undefined;
+    const raw = indexedBackend.getRecord(unitName, TURNS_TABLE, sessionId);
+    return raw !== undefined ? parseStoredTurnRecord(raw) : undefined;
+  };
+
   const saveRecord = async (record: StoredTurnRecord): Promise<StoredTurnRecord> => {
     const kv = assertOpen();
     await kv.putRecord(TURNS_TABLE, record.sessionId, record);
-    records.set(record.sessionId, record);
+    if (indexedBackend !== undefined && isTerminalTurnStatus(record.status)) {
+      records.delete(record.sessionId);
+    } else {
+      records.set(record.sessionId, record);
+    }
     return record;
   };
 
@@ -884,8 +903,17 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
     const toDelete = new Set<SessionId>();
     const retainedTerminal: StoredTurnRecord[] = [];
+    const candidates: StoredTurnRecord[] = [];
+    if (indexedBackend !== undefined) {
+      for (const raw of Object.values(indexedBackend.listRecords(unitName, TURNS_TABLE))) {
+        const parsed = parseStoredTurnRecord(raw);
+        if (parsed !== undefined) candidates.push(parsed);
+      }
+    } else {
+      candidates.push(...records.values());
+    }
 
-    for (const record of records.values()) {
+    for (const record of candidates) {
       if (record.status !== 'completed' && record.status !== 'cancelled' && record.status !== 'failed') continue;
       if (activeSessions.has(record.sessionId)) continue;
       if ((queuedBySession.get(record.sessionId)?.length ?? 0) > 0) continue;
@@ -1603,7 +1631,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       if (activeSessions.has(input.sessionId)) {
         throw new TurnAlreadyActiveError(input.sessionId);
       }
-      const priorRecord = records.get(input.sessionId);
+      const priorRecord = readStoredRecord(input.sessionId);
       if (
         priorRecord !== undefined &&
         priorRecord.status !== 'completed' &&
@@ -1743,7 +1771,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     resumeOptions?: { readonly signal?: AbortSignal },
   ): Promise<DurableTurnRunOutcome> => {
       assertOpen();
-      const stored = records.get(sessionId);
+      const stored = readStoredRecord(sessionId);
       if (
         stored === undefined ||
         stored.status === 'completed' ||
@@ -1997,7 +2025,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         const rawTable = snapshot.tables[TURNS_TABLE] ?? {};
         for (const raw of Object.values(rawTable)) {
           const parsed = parseStoredTurnRecord(raw);
-          if (parsed !== undefined) {
+          if (parsed !== undefined && (indexedBackend === undefined || !isTerminalTurnStatus(parsed.status))) {
             records.set(parsed.sessionId, parsed);
           }
         }
@@ -2044,7 +2072,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         const current = records.get(sessionId);
         return { cancelled: true, ...(current !== undefined ? { state: redactTurnState(current) } : {}) };
       }
-      const stored = records.get(sessionId);
+      const stored = readStoredRecord(sessionId);
       if (
         stored === undefined ||
         stored.status === 'completed' ||
@@ -2165,7 +2193,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         if (settlement !== undefined) {
           await settlement.catch(() => undefined);
         }
-        const stored = records.get(sessionId);
+        const stored = readStoredRecord(sessionId);
         if (stored !== undefined) {
           if (
             stored.status === 'awaiting_approval' &&
@@ -2201,8 +2229,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     },
 
     getTurnState(sessionId: SessionId): DurableTurnState | undefined {
-      const record = records.get(sessionId);
+      const record = readStoredRecord(sessionId);
       return record === undefined ? undefined : redactTurnState(record);
+    },
+
+    getWorkingSetStats(): DurableWorkingSetStats {
+      return {
+        activeCount: records.size,
+        storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, TURNS_TABLE) : records.size,
+      };
     },
 
     async close(): Promise<void> {

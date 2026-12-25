@@ -43,6 +43,12 @@ export interface DurableLockHandle {
 /** Side-effect classification aligned with AI App tool declarations. */
 export type DurableToolSideEffect = 'read' | 'write' | 'destructive' | 'billing';
 
+/** In-memory working-set vs persisted SQLite row counts for bounded-memory stores. */
+export interface DurableWorkingSetStats {
+  readonly activeCount: number;
+  readonly storedCount: number;
+}
+
 /**
  * Crash-recovery replay policy derived from {@link DurableToolSideEffect}:
  * - `auto`: safe to re-execute automatically when interrupted mid-flight.

@@ -1,10 +1,12 @@
 import { SessionId, type SessionId as SessionIdType } from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
+import type { DurableWorkingSetStats } from './contracts.ts';
 import type { DurableHarness } from './harness.ts';
 import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 import type { DurableTaskScheduler } from './scheduler.ts';
+import { isIndexedDurableStorageBackend } from './storage-backend.ts';
 
 const SUBAGENTS_TABLE = 'subagents';
 const SUBAGENT_KEY_MAX_CHARS = 256;
@@ -71,6 +73,7 @@ export interface DurableSubagentCoordinator {
   get(subagentId: string): DurableSubagentRecord | undefined;
   listByParent(parentSessionId: SessionIdType): readonly DurableSubagentRecord[];
   listAll(): readonly DurableSubagentRecord[];
+  getWorkingSetStats(): DurableWorkingSetStats;
   close(): Promise<void>;
 }
 
@@ -169,6 +172,8 @@ export function createDurableSubagentCoordinator(
   const records = new Map<string, DurableSubagentRecord>();
   const inFlightRuns = new Map<string, Promise<DurableSubagentRecord>>();
 
+  const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+
   const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = tail.then(operation);
     tail = result.catch(() => {});
@@ -182,10 +187,45 @@ export function createDurableSubagentCoordinator(
     return unit;
   };
 
+  const readSubagent = (subagentId: string): DurableSubagentRecord | undefined => {
+    const active = records.get(subagentId);
+    if (active !== undefined) return active;
+    if (indexedBackend === undefined) return undefined;
+    const raw = indexedBackend.getRecord(unitName, SUBAGENTS_TABLE, subagentId);
+    return raw !== undefined ? parseStoredSubagent(raw) : undefined;
+  };
+
+  const listAllSubagents = (): DurableSubagentRecord[] => {
+    if (indexedBackend === undefined) {
+      return [...records.values()];
+    }
+    const merged = new Map<string, DurableSubagentRecord>();
+    const rawMap = indexedBackend.listRecords(unitName, SUBAGENTS_TABLE);
+    for (const raw of Object.values(rawMap)) {
+      const parsed = parseStoredSubagent(raw);
+      if (parsed !== undefined) {
+        merged.set(parsed.id, parsed);
+      }
+    }
+    for (const [id, active] of records) {
+      merged.set(id, active);
+    }
+    return [...merged.values()];
+  };
+
   const findByParentAndKey = (parentSessionId: SessionIdType, subagentKey: string): DurableSubagentRecord | undefined => {
     for (const record of records.values()) {
       if (record.parentSessionId === parentSessionId && record.subagentKey === subagentKey) {
         return record;
+      }
+    }
+    if (indexedBackend !== undefined) {
+      const rawMap = indexedBackend.listRecords(unitName, SUBAGENTS_TABLE);
+      for (const raw of Object.values(rawMap)) {
+        const parsed = parseStoredSubagent(raw);
+        if (parsed !== undefined && parsed.parentSessionId === parentSessionId && parsed.subagentKey === subagentKey) {
+          return parsed;
+        }
       }
     }
     return undefined;
@@ -197,7 +237,7 @@ export function createDurableSubagentCoordinator(
     const toDelete = new Set<string>();
     const retainedTerminal: DurableSubagentRecord[] = [];
 
-    for (const record of records.values()) {
+    for (const record of listAllSubagents()) {
       if (record.status === 'running') continue;
       if (cutoff !== undefined && record.updatedAt <= cutoff) {
         toDelete.add(record.id);
@@ -230,7 +270,7 @@ export function createDurableSubagentCoordinator(
   ): Promise<DurableSubagentRecord> => {
     const updated = await exclusive(async () => {
       const kv = assertOpen();
-      const existing = records.get(subagentId);
+      const existing = readSubagent(subagentId);
       if (existing === undefined) {
         throw new RangeError(`Unknown subagent "${subagentId}"`);
       }
@@ -245,7 +285,11 @@ export function createDurableSubagentCoordinator(
         updatedAt: now(),
       };
       await kv.putRecord(SUBAGENTS_TABLE, next.id, next);
-      records.set(next.id, next);
+      if (indexedBackend !== undefined) {
+        records.delete(next.id);
+      } else {
+        records.set(next.id, next);
+      }
       await pruneHistoryLocked(kv);
       return next;
     });
@@ -294,7 +338,7 @@ export function createDurableSubagentCoordinator(
         const rawTable = snapshot.tables[SUBAGENTS_TABLE] ?? {};
         for (const raw of Object.values(rawTable)) {
           const parsed = parseStoredSubagent(raw);
-          if (parsed !== undefined) {
+          if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'running')) {
             records.set(parsed.id, parsed);
           }
         }
@@ -405,7 +449,7 @@ export function createDurableSubagentCoordinator(
 
     run(subagentId: string): Promise<DurableSubagentRecord> {
       assertOpen();
-      const existing = records.get(subagentId);
+      const existing = readSubagent(subagentId);
       if (existing === undefined) {
         throw new RangeError(`Unknown subagent "${subagentId}"`);
       }
@@ -423,13 +467,13 @@ export function createDurableSubagentCoordinator(
       const promise = (async () => {
         try {
           const result = await runChild(existing);
-          const latest = records.get(subagentId);
+          const latest = readSubagent(subagentId);
           if (latest === undefined || latest.status !== 'running') {
             return latest ?? existing;
           }
           return await transition(subagentId, 'completed', result !== undefined ? { result } : {});
         } catch (error) {
-          const latest = records.get(subagentId);
+          const latest = readSubagent(subagentId);
           if (latest === undefined || latest.status !== 'running') {
             return latest ?? existing;
           }
@@ -466,12 +510,12 @@ export function createDurableSubagentCoordinator(
     },
 
     get(subagentId: string): DurableSubagentRecord | undefined {
-      return records.get(subagentId);
+      return readSubagent(subagentId);
     },
 
     listByParent(parentSessionId: SessionIdType): readonly DurableSubagentRecord[] {
       const out: DurableSubagentRecord[] = [];
-      for (const record of records.values()) {
+      for (const record of listAllSubagents()) {
         if (record.parentSessionId === parentSessionId) {
           out.push(record);
         }
@@ -481,23 +525,32 @@ export function createDurableSubagentCoordinator(
     },
 
     listAll(): readonly DurableSubagentRecord[] {
-      const out = [...records.values()];
+      const out = listAllSubagents();
       out.sort((a, b) => a.createdAt - b.createdAt);
       return out;
+    },
+
+    getWorkingSetStats(): DurableWorkingSetStats {
+      return {
+        activeCount: records.size,
+        storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, SUBAGENTS_TABLE) : records.size,
+      };
     },
 
     purgeSession(sessionId: SessionIdType): Promise<number> {
       return exclusive(async () => {
         const kv = assertOpen();
         const toDelete: string[] = [];
-        for (const record of records.values()) {
+        for (const record of listAllSubagents()) {
           if (record.parentSessionId === sessionId || record.childSessionId === sessionId) {
             toDelete.push(record.id);
           }
         }
-        for (const id of toDelete) {
-          await kv.deleteRecord(SUBAGENTS_TABLE, id);
-          records.delete(id);
+        if (toDelete.length > 0) {
+          await kv.deleteRecords(SUBAGENTS_TABLE, toDelete);
+          for (const id of toDelete) {
+            records.delete(id);
+          }
         }
         return toDelete.length;
       });

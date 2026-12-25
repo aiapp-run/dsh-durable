@@ -28,6 +28,7 @@ import {
   type DurableTurnRetryPolicy,
   type DurableTurnRunner,
   type DurableTurnToolExecutor,
+  type DurableWorkingSetStats,
 } from '@aiapp-dsh/dsh-durable-core';
 import { adaptCloudflareDurableStorage } from './adapters.ts';
 import { createHibernatableSessionBridge, type HibernatableSessionBridge } from './websocket-bridge.ts';
@@ -105,6 +106,10 @@ export interface DshDurableObjectRuntimeOptions {
   };
   readonly turns?: DshDurableObjectTurnsConfig;
   readonly entities?: readonly DurableEntityDefinition<unknown>[];
+  readonly entityConfig?: {
+    readonly maxChangelogEntries?: number;
+    readonly changelogRetentionMs?: number;
+  };
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
   readonly now?: () => number;
@@ -126,6 +131,11 @@ export interface DshDurableObjectRuntime {
   readonly websocketBridge?: HibernatableSessionBridge;
   readonly clock: DurableScheduleClock;
   readonly observer?: DurableObserver;
+  getWorkingSetStats(): {
+    readonly turns?: DurableWorkingSetStats;
+    readonly tasks: DurableWorkingSetStats;
+    readonly subagents: DurableWorkingSetStats;
+  };
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
 
@@ -184,6 +194,12 @@ export async function createDshDurableObjectRuntime(
       const entityStore = createDurableEntityStore({
         storage: adapted.sql,
         ...(options.entities !== undefined ? { definitions: options.entities } : {}),
+        ...(options.entityConfig?.maxChangelogEntries !== undefined
+          ? { maxChangelogEntries: options.entityConfig.maxChangelogEntries }
+          : {}),
+        ...(options.entityConfig?.changelogRetentionMs !== undefined
+          ? { changelogRetentionMs: options.entityConfig.changelogRetentionMs }
+          : {}),
         isSessionWriteOwned: id => sessionPersistence.isWriteOwned(id),
         onSessionEvents: (sid, evs) => {
           durableHarnessRef?.events.publish(sid, evs);
@@ -375,6 +391,11 @@ export async function createDshDurableObjectRuntime(
         ...(websocketBridge !== undefined ? { websocketBridge } : {}),
         clock: adapted.clock,
         ...(options.observer !== undefined ? { observer: options.observer } : {}),
+        getWorkingSetStats: () => ({
+          ...(bootedTurnRunner !== undefined ? { turns: bootedTurnRunner.getWorkingSetStats() } : {}),
+          tasks: bootedScheduler.getWorkingSetStats(),
+          subagents: bootedSubagents.getWorkingSetStats(),
+        }),
         hibernate,
       };
     } catch (error) {

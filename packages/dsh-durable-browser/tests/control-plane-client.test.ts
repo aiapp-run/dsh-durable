@@ -85,4 +85,50 @@ test('createDurableControlPlaneClient calls control-plane routes with bounded JS
   });
   assert.equal(capturedWsUrl, 'wss://agent.example.test/sessions/s1/ws?afterSeq=3&token=ws-tok');
   wsClient.close();
+
+  // Verify connectSession updates afterSeq & afterEntitySeq on reconnect handshake URL.
+  const reconnectUrls: string[] = [];
+  const sockets: Array<{ listeners: Map<string, Set<(ev: unknown) => void>> }> = [];
+  const wsReconnect = client.connectSession('s1', {
+    afterSeq: 3,
+    afterEntitySeq: 4,
+    wsToken: 'ws-tok',
+    reconnect: true,
+    initialReconnectDelayMs: 5,
+    maxReconnectDelayMs: 10,
+    createSocket(url) {
+      reconnectUrls.push(url);
+      const listeners = new Map<string, Set<(ev: unknown) => void>>();
+      sockets.push({ listeners });
+      return {
+        send() {},
+        close() {},
+        addEventListener(type, fn) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+      };
+    },
+  });
+  // Emit open, event(seq:3), entity(entitySeq:4), then close -> should reconnect with afterSeq=4&afterEntitySeq=5
+  for (const fn of sockets[0]!.listeners.get('open') ?? []) fn({});
+  for (const fn of sockets[0]!.listeners.get('message') ?? []) {
+    fn({ data: JSON.stringify({ type: 'session/event', sessionId: 's1', event: { seq: 3, type: 'turn/start', time: 1, data: { turn: 1 } } }) });
+    fn({ data: JSON.stringify({ type: 'entity/update', entitySeq: 4, sessionId: 's1', entityType: 'plugin:app/t', entityId: '1', op: 'put', rev: 1 }) });
+  }
+  for (const fn of sockets[0]!.listeners.get('close') ?? []) fn({});
+  for (let i = 0; i < 30; i += 1) {
+    if (reconnectUrls.length >= 2) break;
+    await new Promise(r => setTimeout(r, 10));
+  }
+  wsReconnect.close();
+  assert.equal(reconnectUrls[0], 'wss://agent.example.test/sessions/s1/ws?afterSeq=3&afterEntitySeq=4&token=ws-tok');
+  assert.equal(reconnectUrls[1], 'wss://agent.example.test/sessions/s1/ws?afterSeq=4&afterEntitySeq=5&token=ws-tok');
 });

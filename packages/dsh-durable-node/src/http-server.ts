@@ -388,10 +388,12 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
             writeSse('session/event', { sessionId, event });
           },
           onCatchUpComplete(nextSeq) {
+            const finalNextEntitySeq =
+              nextEntitySeq !== undefined ? Math.max(nextEntitySeq, lastSentEntitySeq + 1) : undefined;
             writeSse('session/caught_up', {
               sessionId,
               nextSeq,
-              ...(nextEntitySeq !== undefined ? { nextEntitySeq } : {}),
+              ...(finalNextEntitySeq !== undefined ? { nextEntitySeq: finalNextEntitySeq } : {}),
               ...(entitySyncTruncated !== undefined ? { entitySyncTruncated } : {}),
             });
           },

@@ -1,8 +1,9 @@
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
-import type { DurableAlarmHandle } from './contracts.ts';
+import type { DurableAlarmHandle, DurableWorkingSetStats } from './contracts.ts';
 import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
+import { isIndexedDurableStorageBackend } from './storage-backend.ts';
 
 const TASKS_TABLE = 'tasks';
 const EVENT_KEY_MAX_CHARS = 256;
@@ -51,6 +52,7 @@ export interface DurableTaskScheduler {
   getTask(taskId: string): DurableScheduledTask | undefined;
   listPending(sessionId?: SessionId): readonly DurableScheduledTask[];
   listTasks(sessionId?: SessionId): readonly DurableScheduledTask[];
+  getWorkingSetStats(): DurableWorkingSetStats;
   close(): Promise<void>;
 }
 
@@ -137,6 +139,25 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
   let closed = false;
   let tail: Promise<unknown> = Promise.resolve();
   const tasks = new Map<string, DurableScheduledTask>();
+  const indexedBackend = isIndexedDurableStorageBackend(options.backend) ? options.backend : undefined;
+
+  const listAllPersistedTasks = (): DurableScheduledTask[] => {
+    if (indexedBackend === undefined) {
+      return [...tasks.values()];
+    }
+    const merged = new Map<string, DurableScheduledTask>();
+    const rawMap = indexedBackend.listRecords(unitName, TASKS_TABLE);
+    for (const raw of Object.values(rawMap)) {
+      const parsed = parseStoredTask(raw);
+      if (parsed !== undefined) {
+        merged.set(parsed.id, parsed);
+      }
+    }
+    for (const [id, active] of tasks) {
+      merged.set(id, active);
+    }
+    return [...merged.values()];
+  };
 
   const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = tail.then(operation);
@@ -197,7 +218,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
     const toDelete = new Set<string>();
     const retainedTerminal: DurableScheduledTask[] = [];
 
-    for (const task of tasks.values()) {
+    for (const task of listAllPersistedTasks()) {
       if (task.status === 'pending' || excludeIds?.has(task.id)) continue;
       if (cutoff !== undefined && task.updatedAt <= cutoff) {
         toDelete.add(task.id);
@@ -243,7 +264,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         const rawTable = snapshot.tables[TASKS_TABLE] ?? {};
         for (const raw of Object.values(rawTable)) {
           const parsed = parseStoredTask(raw);
-          if (parsed !== undefined) {
+          if (parsed !== undefined && (indexedBackend === undefined || parsed.status === 'pending')) {
             tasks.set(parsed.id, parsed);
           }
         }
@@ -364,7 +385,11 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
               updatedAt: currentNow,
             };
             await kv.putRecord(TASKS_TABLE, updated.id, updated);
-            tasks.set(updated.id, updated);
+            if (indexedBackend !== undefined) {
+              tasks.delete(updated.id);
+            } else {
+              tasks.set(updated.id, updated);
+            }
             matches.push(updated);
           }
         }
@@ -391,7 +416,11 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           updatedAt: now(),
         };
         await kv.putRecord(TASKS_TABLE, updated.id, updated);
-        tasks.set(updated.id, updated);
+        if (indexedBackend !== undefined) {
+          tasks.delete(updated.id);
+        } else {
+          tasks.set(updated.id, updated);
+        }
         await syncHostAlarm();
         await pruneHistoryLocked(kv);
         return true;
@@ -415,7 +444,11 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
                 updatedAt: currentNow,
               };
               await kv.putRecord(TASKS_TABLE, updated.id, updated);
-              tasks.set(updated.id, updated);
+              if (indexedBackend !== undefined) {
+                tasks.delete(updated.id);
+              } else {
+                tasks.set(updated.id, updated);
+              }
               fired.push(updated);
             } else {
               hasPendingAlarm = true;
@@ -445,16 +478,16 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         const toDelete: string[] = [];
-        for (const task of tasks.values()) {
+        for (const task of listAllPersistedTasks()) {
           if (task.sessionId === sessionId) {
             toDelete.push(task.id);
           }
         }
-        for (const taskId of toDelete) {
-          await kv.deleteRecord(TASKS_TABLE, taskId);
-          tasks.delete(taskId);
-        }
         if (toDelete.length > 0) {
+          await kv.deleteRecords(TASKS_TABLE, toDelete);
+          for (const taskId of toDelete) {
+            tasks.delete(taskId);
+          }
           await syncHostAlarm();
         }
         return toDelete.length;
@@ -462,7 +495,11 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
     },
 
     getTask(taskId: string): DurableScheduledTask | undefined {
-      return tasks.get(taskId);
+      const active = tasks.get(taskId);
+      if (active !== undefined) return active;
+      if (indexedBackend === undefined) return undefined;
+      const raw = indexedBackend.getRecord(unitName, TASKS_TABLE, taskId);
+      return raw !== undefined ? parseStoredTask(raw) : undefined;
     },
 
     listPending(sessionId?: SessionId): readonly DurableScheduledTask[] {
@@ -478,13 +515,20 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
 
     listTasks(sessionId?: SessionId): readonly DurableScheduledTask[] {
       const out: DurableScheduledTask[] = [];
-      for (const task of tasks.values()) {
+      for (const task of listAllPersistedTasks()) {
         if (sessionId === undefined || task.sessionId === sessionId) {
           out.push(task);
         }
       }
       out.sort((a, b) => a.createdAt - b.createdAt);
       return out;
+    },
+
+    getWorkingSetStats(): DurableWorkingSetStats {
+      return {
+        activeCount: tasks.size,
+        storedCount: indexedBackend !== undefined ? indexedBackend.countRecords(unitName, TASKS_TABLE) : tasks.size,
+      };
     },
 
     close(): Promise<void> {

@@ -29,6 +29,7 @@ import {
   type DurableTurnRetryPolicy,
   type DurableTurnRunner,
   type DurableTurnToolExecutor,
+  type DurableWorkingSetStats,
 } from '@aiapp-dsh/dsh-durable-core';
 import { createNodeSqliteHandle, createNodeSqliteKvHandle, type NodeSqliteHandle } from './sqlite-handle.ts';
 
@@ -62,6 +63,10 @@ export interface NodeDurableRuntimeOptions {
   };
   readonly turns?: NodeDurableTurnsConfig;
   readonly entities?: readonly DurableEntityDefinition<unknown>[];
+  readonly entityConfig?: {
+    readonly maxChangelogEntries?: number;
+    readonly changelogRetentionMs?: number;
+  };
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
   readonly now?: () => number;
@@ -83,6 +88,11 @@ export interface NodeDurableRuntime {
   readonly turnRunner?: DurableTurnRunner;
   readonly clock: DurableScheduleClock;
   readonly observer?: DurableObserver;
+  getWorkingSetStats(): {
+    readonly turns?: DurableWorkingSetStats;
+    readonly tasks: DurableWorkingSetStats;
+    readonly subagents: DurableWorkingSetStats;
+  };
   shutdown(): Promise<void>;
 }
 
@@ -190,6 +200,12 @@ export async function createNodeDurableRuntime(
     const entityStore = createDurableEntityStore({
       storage: sql,
       ...(options.entities !== undefined ? { definitions: options.entities } : {}),
+      ...(options.entityConfig?.maxChangelogEntries !== undefined
+        ? { maxChangelogEntries: options.entityConfig.maxChangelogEntries }
+        : {}),
+      ...(options.entityConfig?.changelogRetentionMs !== undefined
+        ? { changelogRetentionMs: options.entityConfig.changelogRetentionMs }
+        : {}),
       isSessionWriteOwned: id => sessionPersistence.isWriteOwned(id),
       onSessionEvents: (sid, evs) => {
         durableHarnessRef?.events.publish(sid, evs);
@@ -362,6 +378,11 @@ export async function createNodeDurableRuntime(
       ...(turnRunner !== undefined ? { turnRunner } : {}),
       clock,
       ...(options.observer !== undefined ? { observer: options.observer } : {}),
+      getWorkingSetStats: () => ({
+        ...(bootedTurnRunner !== undefined ? { turns: bootedTurnRunner.getWorkingSetStats() } : {}),
+        tasks: bootedScheduler.getWorkingSetStats(),
+        subagents: bootedSubagents.getWorkingSetStats(),
+      }),
       shutdown,
     };
   } catch (error) {

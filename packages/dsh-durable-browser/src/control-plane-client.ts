@@ -540,22 +540,23 @@ export function createDurableControlPlaneClient(
     },
     connectSession(sessionId, wsOptions) {
       const { afterSeq, afterEntitySeq, wsToken, ...sessionOptions } = wsOptions;
-      const wsUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/ws`);
-      wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-      if (afterSeq !== undefined) {
-        wsUrl.searchParams.set('afterSeq', String(afterSeq));
-      }
-      if (afterEntitySeq !== undefined) {
-        wsUrl.searchParams.set('afterEntitySeq', String(afterEntitySeq));
-      }
-      if (wsToken !== undefined && wsToken.length > 0) {
-        wsUrl.searchParams.set('token', wsToken);
-      }
+      const buildWsUrl = (nextSeq: number, nextEntitySeq?: number): string => {
+        const wsUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/ws`);
+        wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl.searchParams.set('afterSeq', String(nextSeq));
+        if (nextEntitySeq !== undefined) {
+          wsUrl.searchParams.set('afterEntitySeq', String(nextEntitySeq));
+        }
+        if (wsToken !== undefined && wsToken.length > 0) {
+          wsUrl.searchParams.set('token', wsToken);
+        }
+        return wsUrl.toString();
+      };
       return createDurableSessionClient({
         ...sessionOptions,
         ...(afterSeq !== undefined ? { initialAfterSeq: afterSeq } : {}),
         ...(afterEntitySeq !== undefined ? { initialAfterEntitySeq: afterEntitySeq } : {}),
-        url: wsUrl.toString(),
+        url: buildWsUrl,
       });
     },
     connectSessionSse(sessionId, sseOptions = {}) {

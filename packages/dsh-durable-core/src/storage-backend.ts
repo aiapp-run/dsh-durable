@@ -34,6 +34,36 @@ export interface DurableUnitSnapshot {
   readonly corrupt?: readonly QuarantinedStorageRow[];
 }
 
+/** StorageBackend extended with indexed SQLite point-lookup & prefix-scan queries for working-set eviction. */
+export interface IndexedDurableStorageBackend extends StorageBackend {
+  getRecord(unitName: string, table: string, key: string): unknown;
+  listRecords(
+    unitName: string,
+    table: string,
+    options?: { readonly keyPrefix?: string; readonly limit?: number },
+  ): Readonly<Record<string, unknown>>;
+  countRecords(unitName: string, table: string): number;
+}
+
+/** Type guard for {@link IndexedDurableStorageBackend}. */
+export function isIndexedDurableStorageBackend(backend: StorageBackend): backend is IndexedDurableStorageBackend {
+  return (
+    typeof Reflect.get(backend, 'getRecord') === 'function' &&
+    typeof Reflect.get(backend, 'listRecords') === 'function' &&
+    typeof Reflect.get(backend, 'countRecords') === 'function'
+  );
+}
+
+function prefixUpperBound(prefix: string): string | undefined {
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return `${prefix.slice(0, i)}${String.fromCharCode(code + 1)}`;
+    }
+  }
+  return undefined;
+}
+
 /** SQLite-backed KV storage backend implementing `@deepseek-ai/dsh-storage` `StorageBackend`. */
 export class DurableStorageBackend implements StorageBackend {
   private readonly units = new Map<string, KvUnit>();
@@ -276,6 +306,139 @@ export class DurableStorageBackend implements StorageBackend {
     };
     this.units.set(name, unit);
     return unit;
+  }
+
+  getRecord(unitName: string, table: string, key: string): unknown {
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    if (typeof key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+      throw new StorageError('malformed-medium', `Invalid or forbidden record key in ${unitName}`);
+    }
+    const row = this.storage.sql
+      .exec<{ value: string }>('SELECT value FROM dsh_storage_records WHERE unit=? AND tab=? AND key=?', unitName, table, key)
+      .toArray()[0];
+    if (row === undefined || typeof row.value !== 'string') return undefined;
+    try {
+      const parsed = parseSafeJson(row.value, STORAGE_PAYLOAD_BUDGET);
+      return parsed;
+    } catch (err) {
+      if (err instanceof SafeJsonError && err.code === 'invalid_json') {
+        return undefined;
+      }
+      throw err;
+    }
+  }
+
+  listRecords(
+    unitName: string,
+    table: string,
+    options?: { readonly keyPrefix?: string; readonly limit?: number },
+  ): Readonly<Record<string, unknown>> {
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    const limit = options?.limit;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000)) {
+      throw new RangeError(`limit must be a positive safe integer <= 10000, got ${String(limit)}`);
+    }
+    const prefix = options?.keyPrefix;
+    let rows: Array<{ key: string; value: string }>;
+    if (prefix !== undefined && prefix.length > 0) {
+      const upper = prefixUpperBound(prefix);
+      if (upper !== undefined) {
+        rows =
+          limit !== undefined
+            ? this.storage.sql
+                .exec<{ key: string; value: string }>(
+                  'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? AND key>=? AND key<? ORDER BY key ASC LIMIT ?',
+                  unitName,
+                  table,
+                  prefix,
+                  upper,
+                  limit,
+                )
+                .toArray()
+            : this.storage.sql
+                .exec<{ key: string; value: string }>(
+                  'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? AND key>=? AND key<? ORDER BY key ASC',
+                  unitName,
+                  table,
+                  prefix,
+                  upper,
+                )
+                .toArray();
+      } else {
+        rows =
+          limit !== undefined
+            ? this.storage.sql
+                .exec<{ key: string; value: string }>(
+                  'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? AND key>=? ORDER BY key ASC LIMIT ?',
+                  unitName,
+                  table,
+                  prefix,
+                  limit,
+                )
+                .toArray()
+            : this.storage.sql
+                .exec<{ key: string; value: string }>(
+                  'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? AND key>=? ORDER BY key ASC',
+                  unitName,
+                  table,
+                  prefix,
+                )
+                .toArray();
+      }
+    } else {
+      rows =
+        limit !== undefined
+          ? this.storage.sql
+              .exec<{ key: string; value: string }>(
+                'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? ORDER BY key ASC LIMIT ?',
+                unitName,
+                table,
+                limit,
+              )
+              .toArray()
+          : this.storage.sql
+              .exec<{ key: string; value: string }>(
+                'SELECT key,value FROM dsh_storage_records WHERE unit=? AND tab=? ORDER BY key ASC',
+                unitName,
+                table,
+              )
+              .toArray();
+    }
+
+    const out: Record<string, unknown> = {};
+    for (const row of rows) {
+      if (typeof row.key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(row.key)) continue;
+      if (typeof row.value !== 'string') continue;
+      try {
+        const decoded = parseSafeJson(row.value, STORAGE_PAYLOAD_BUDGET);
+        Object.defineProperty(out, row.key, {
+          value: decoded,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } catch (err) {
+        if (err instanceof SafeJsonError && err.code === 'invalid_json') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return out;
+  }
+
+  countRecords(unitName: string, table: string): number {
+    if (!UNIT_NAME_RE.test(unitName) || !UNIT_NAME_RE.test(table)) {
+      throw new StorageError('malformed-medium', 'Invalid storage unit or table name');
+    }
+    const row = this.storage.sql
+      .exec<{ n: number }>('SELECT COUNT(*) AS n FROM dsh_storage_records WHERE unit=? AND tab=?', unitName, table)
+      .toArray()[0];
+    return safeByteSum(row?.n);
   }
 
   close(): Promise<void> {
