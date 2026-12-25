@@ -163,6 +163,30 @@ test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover,
   );
   assert.equal((await call('/health', { method: 'POST' })).status, 405);
 
+  // Create session via POST /sessions (and verify 409 duplicate + 400 invalid body).
+  const createRes = await call('/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'http-created-1', createdAt: 1234 }),
+  });
+  assert.equal(createRes.status, 201);
+  assert.deepEqual(await createRes.json(), { id: 'http-created-1', createdAt: 1234 });
+  assert.equal(
+    (
+      await call('/sessions', {
+        method: 'POST',
+        body: JSON.stringify({ id: 'http-created-1' }),
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await call('/sessions', { method: 'POST', body: JSON.stringify({ id: '' }) })).status, 400);
+
+  // Recover while write handle is open returns 409 session_already_owned.
+  const lockedHandle = await runtime.sessionPersistence.open('http-sess-1' as never, 'write');
+  assert.equal((await call('/sessions/http-sess-1/recover', { method: 'POST' })).status, 409);
+  await lockedHandle.close();
+
   // Recover open parent turn via POST /sessions/:id/recover.
   const recoverRes = await call('/sessions/http-sess-1/recover', { method: 'POST' });
   assert.equal(recoverRes.status, 200);

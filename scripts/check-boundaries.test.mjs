@@ -43,6 +43,11 @@ test('boundary scanner fails closed on host-leakage and unsafe-boundary fixtures
       join(root, 'packages/dsh-durable/src/index.ts'),
       "export * from '@aiapp-dsh/dsh-durable-node';\n",
     );
+    mkdirSync(join(root, 'packages/dsh-durable-browser/src'), { recursive: true });
+    writeFileSync(
+      join(root, 'packages/dsh-durable-browser/src/bad-browser.ts'),
+      "import type { DurableKvHandle } from '@aiapp-dsh/dsh-durable-core';\nimport { join } from 'node:path';\nexport type X = DurableKvHandle;\nexport const p = join('a', 'b');\n",
+    );
 
     const result = scanBoundaries(root);
     assert.ok(result.violations.some((v) => v.includes('@cloudflare/*')));
@@ -54,6 +59,8 @@ test('boundary scanner fails closed on host-leakage and unsafe-boundary fixtures
     assert.ok(result.violations.some((v) => v.includes('Number.isInteger(')));
     assert.ok(result.violations.some((v) => v.includes('new TextDecoder()')));
     assert.ok(result.violations.some((v) => v.includes('core umbrella entrypoint')));
+    assert.ok(result.violations.some((v) => v.includes('root @aiapp-dsh/dsh-durable-core barrel import in dsh-durable-browser')));
+    assert.ok(result.violations.some((v) => v.includes('node:* import in dsh-durable-browser')));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

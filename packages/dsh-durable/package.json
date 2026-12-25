@@ -4,6 +4,7 @@
   "description": "Unified entrypoint for @aiapp-dsh/dsh-durable-core and runtime adapters (Cloudflare Durable Objects, Browser, Node.js).",
   "type": "module",
   "private": true,
+  "sideEffects": false,
   "files": [
     "dist"
   ],

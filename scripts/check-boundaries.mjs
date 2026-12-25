@@ -24,6 +24,14 @@ const GENERAL_FORBIDDEN_PATTERNS = [
   { re: /\.(?:text|json)\s*\(\s*\)/, label: 'unbounded .text() / .json() (use bounded helper)', allowFile: 'payload-scan.ts' },
 ];
 
+const BROWSER_FORBIDDEN_PATTERNS = [
+  { re: /['"]cloudflare:[^'"]+['"]/, label: 'cloudflare:* import in dsh-durable-browser' },
+  { re: /['"]@cloudflare\/[^'"]+['"]/, label: '@cloudflare/* import in dsh-durable-browser' },
+  { re: /['"]node:[^'"]+['"]/, label: 'node:* import in dsh-durable-browser' },
+  { re: /\bBuffer\b/, label: 'Node Buffer reference in dsh-durable-browser' },
+  { re: /['"]@aiapp-dsh\/dsh-durable-core['"]/, label: 'root @aiapp-dsh/dsh-durable-core barrel import in dsh-durable-browser (use pure subpath like /contracts, /payload-scan, /ws-protocol)' },
+];
+
 const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts', 'session-stream.ts', 'ws-protocol.ts'];
 
 const UMBRELLA_FORBIDDEN_IMPORTS = [
@@ -57,6 +65,19 @@ export function scanBoundaries(repoRoot = DEFAULT_REPO_ROOT) {
   for (const fileAbs of coreFiles) {
     const lines = readFileSync(fileAbs, 'utf8').split(/\r?\n/);
     for (const rule of CORE_FORBIDDEN_PATTERNS) {
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] ?? '';
+        if (rule.re.test(line)) {
+          violations.push(`${rule.label}: ${relative(repoRoot, fileAbs)}:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+  }
+
+  const browserSrc = join(repoRoot, 'packages', 'dsh-durable-browser', 'src');
+  for (const fileAbs of collectSourceFiles(browserSrc)) {
+    const lines = readFileSync(fileAbs, 'utf8').split(/\r?\n/);
+    for (const rule of BROWSER_FORBIDDEN_PATTERNS) {
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i] ?? '';
         if (rule.re.test(line)) {

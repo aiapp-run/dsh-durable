@@ -4,6 +4,7 @@
   "description": "Browser Web Locks and client-side durability helpers for @aiapp-dsh/dsh-durable-core.",
   "type": "module",
   "private": true,
+  "sideEffects": false,
   "files": [
     "dist"
   ],

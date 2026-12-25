@@ -4,6 +4,7 @@
   "description": "Runtime-agnostic durable contracts, SQLite SessionPersistence, KV/Alarm/Approval stores, and replay-safety Cordis plugin for @deepseek-ai/dsh.",
   "type": "module",
   "private": true,
+  "sideEffects": false,
   "files": [
     "dist"
   ],

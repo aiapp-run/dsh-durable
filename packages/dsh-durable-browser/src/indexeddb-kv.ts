@@ -1,4 +1,5 @@
-import { FORBIDDEN_PROTOTYPE_KEYS, type DurableKvHandle } from '@aiapp-dsh/dsh-durable-core';
+import type { DurableKvHandle } from '@aiapp-dsh/dsh-durable-core/contracts';
+import { FORBIDDEN_PROTOTYPE_KEYS } from '@aiapp-dsh/dsh-durable-core/payload-scan';
 
 export interface IndexedDbKvOptions {
   readonly indexedDB?: IDBFactory;

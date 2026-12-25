@@ -4,6 +4,7 @@
   "description": "Cloudflare Durable Objects storage, alarm, and hibernation harness adapters for @aiapp-dsh/dsh-durable-core.",
   "type": "module",
   "private": true,
+  "sideEffects": false,
   "files": [
     "dist"
   ],

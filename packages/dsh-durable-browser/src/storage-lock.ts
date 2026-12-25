@@ -1,4 +1,4 @@
-import type { DurableLockHandle } from '@aiapp-dsh/dsh-durable-core';
+import type { DurableLockHandle } from '@aiapp-dsh/dsh-durable-core/contracts';
 
 export type BrowserStorageLockErrorCode = 'LOCKS_UNAVAILABLE' | 'LOCK_UNAVAILABLE' | 'LOCK_FAILED';
 

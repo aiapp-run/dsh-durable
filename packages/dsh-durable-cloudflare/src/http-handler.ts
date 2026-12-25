@@ -6,6 +6,7 @@ import {
 } from '@aiapp-dsh/dsh-durable-core';
 import {
   SessionAlreadyExistsError,
+  SessionAlreadyOwnedError,
   SessionPersistenceNotFoundError,
 } from '@deepseek-ai/dsh-session-persistence';
 import type { DshDurableObjectRuntime } from './do-harness.ts';
@@ -168,7 +169,12 @@ export function createDshDurableObjectFetchHandler(
   const { sessionPersistence, durableHarness, websocketBridge } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return jsonResponse(400, { error: 'invalid_url' });
+    }
     const segments = url.pathname.split('/').filter(Boolean);
     const method = request.method.toUpperCase();
 
@@ -178,9 +184,58 @@ export function createDshDurableObjectFetchHandler(
     }
 
     if (segments.length === 1 && segments[0] === 'sessions') {
-      if (method !== 'GET') return jsonResponse(405, { error: 'method_not_allowed' });
-      const sessions = await sessionPersistence.list();
-      return jsonResponse(200, { sessions });
+      if (method === 'GET') {
+        const sessions = await sessionPersistence.list();
+        return jsonResponse(200, { sessions });
+      }
+      if (method === 'POST') {
+        const body = await readBoundedRequestJson(request, maxBodyBytes);
+        if (!body.ok) {
+          return jsonResponse(body.status, { error: body.error });
+        }
+        const idRaw = Reflect.get(body.value, 'id');
+        if (typeof idRaw !== 'string' || idRaw.length === 0) {
+          return jsonResponse(400, { error: 'invalid_session_id' });
+        }
+        const createdAtRaw = Reflect.get(body.value, 'createdAt');
+        if (
+          createdAtRaw !== undefined &&
+          (typeof createdAtRaw !== 'number' || !Number.isSafeInteger(createdAtRaw) || createdAtRaw < 0)
+        ) {
+          return jsonResponse(400, { error: 'invalid_created_at' });
+        }
+        const cwdRaw = Reflect.get(body.value, 'cwd');
+        if (cwdRaw !== undefined && typeof cwdRaw !== 'string') {
+          return jsonResponse(400, { error: 'invalid_cwd' });
+        }
+        const agentPresetRaw = Reflect.get(body.value, 'agentPreset');
+        if (agentPresetRaw !== undefined && typeof agentPresetRaw !== 'string') {
+          return jsonResponse(400, { error: 'invalid_agent_preset' });
+        }
+
+        const createdAt = createdAtRaw ?? Date.now();
+        try {
+          const handle = await sessionPersistence.create({
+            version: 4,
+            id: idRaw as SessionId,
+            createdAt,
+            isSeeded: false,
+            ...(cwdRaw !== undefined ? { cwd: cwdRaw } : {}),
+            ...(agentPresetRaw !== undefined ? { agentPreset: agentPresetRaw } : {}),
+          });
+          await handle.close();
+          return jsonResponse(201, { id: idRaw, createdAt });
+        } catch (error) {
+          if (error instanceof SessionAlreadyExistsError) {
+            return jsonResponse(409, { error: 'session_already_exists' });
+          }
+          if (error instanceof TypeError || error instanceof RangeError) {
+            return jsonResponse(400, { error: error.message });
+          }
+          throw error;
+        }
+      }
+      return jsonResponse(405, { error: 'method_not_allowed' });
     }
 
     if (segments.length >= 2 && segments[0] === 'sessions') {
@@ -297,6 +352,9 @@ export function createDshDurableObjectFetchHandler(
         } catch (error) {
           if (error instanceof SessionPersistenceNotFoundError) {
             return jsonResponse(404, { error: 'session_not_found' });
+          }
+          if (error instanceof SessionAlreadyOwnedError) {
+            return jsonResponse(409, { error: 'session_already_owned' });
           }
           throw error;
         }

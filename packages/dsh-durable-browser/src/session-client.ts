@@ -1,11 +1,11 @@
+import type { DurableHarnessEvent } from '@aiapp-dsh/dsh-durable-core/harness';
 import {
   DEFAULT_WS_MAX_FRAME_BYTES,
   parseServerWsFrame,
-  type DurableHarnessEvent,
   type DurableWsClientFrame,
   type DurableWsErrorCode,
   type DurableWsServerFrame,
-} from '@aiapp-dsh/dsh-durable-core';
+} from '@aiapp-dsh/dsh-durable-core/ws-protocol';
 
 type SessionEventFrame = Extract<DurableWsServerFrame, { readonly type: 'session/event' }>;
 type SessionId = SessionEventFrame['sessionId'];

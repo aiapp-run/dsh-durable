@@ -4,6 +4,7 @@
   "description": "Node.js built-in node:sqlite (WAL) runtime, KV store, and lifecycle harness for @aiapp-dsh/dsh-durable-core.",
   "type": "module",
   "private": true,
+  "sideEffects": false,
   "files": [
     "dist"
   ],
