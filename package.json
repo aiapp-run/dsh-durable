@@ -14,6 +14,7 @@
     "test": "pnpm -r --filter './packages/*' test && node --test scripts/check-boundaries.test.mjs",
     "check:browser-bundle": "node scripts/check-browser-bundle.mjs",
     "verify:examples": "node scripts/verify-examples.mjs",
+    "verify:tarballs": "node scripts/verify-package-tarballs.mjs",
     "verify:workerd": "node scripts/verify-workerd-e2e.mjs",
     "check:all": "pnpm check:boundaries && pnpm build && pnpm typecheck && pnpm test"
   },
