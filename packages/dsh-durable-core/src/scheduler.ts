@@ -321,8 +321,15 @@ function parseStoredTask(raw: unknown): DurableScheduledTask | undefined {
   if (kind === 'interval' && (typeof intervalMs !== 'number' || !Number.isSafeInteger(intervalMs) || intervalMs < 1)) {
     return undefined;
   }
-  if (kind === 'cron' && (typeof cron !== 'string' || cron.length === 0)) {
-    return undefined;
+  if (kind === 'cron') {
+    if (typeof cron !== 'string' || cron.length === 0) {
+      return undefined;
+    }
+    try {
+      parseCronExpression(cron);
+    } catch {
+      return undefined;
+    }
   }
   return {
     id,
@@ -663,6 +670,9 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         if (input.key !== undefined) {
           for (const existing of tasks.values()) {
             if (existing.kind === 'interval' && existing.sessionId === sessionId && existing.scheduleKey === input.key && existing.status === 'pending') {
+              if (input.maxRuns !== undefined && (existing.runCount ?? 0) >= input.maxRuns) {
+                throw new RangeError('maxRuns must be greater than current runCount');
+              }
               const updated: DurableScheduledTask = {
                 ...existing,
                 intervalMs: input.intervalMs,
@@ -727,6 +737,9 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         if (input.key !== undefined) {
           for (const existing of tasks.values()) {
             if (existing.kind === 'cron' && existing.sessionId === sessionId && existing.scheduleKey === input.key && existing.status === 'pending') {
+              if (input.maxRuns !== undefined && (existing.runCount ?? 0) >= input.maxRuns) {
+                throw new RangeError('maxRuns must be greater than current runCount');
+              }
               const updated: DurableScheduledTask = {
                 ...existing,
                 cron: normalizedCron,
@@ -861,24 +874,49 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
                   fired.push(completed);
                   terminalFiredIds.add(completed.id);
                 } else {
-                  const nextWakeAt =
-                    task.kind === 'interval'
-                      ? task.catchUpPolicy === 'single'
+                  let nextWakeAt: number | undefined;
+                  if (task.kind === 'interval') {
+                    nextWakeAt =
+                      task.catchUpPolicy === 'single'
                         ? Math.max(currentNow + 1, task.wakeAt + (task.intervalMs ?? 1))
-                        : currentNow + (task.intervalMs ?? 1)
-                      : computeNextCronTime(task.cron!, currentNow);
-                  const rescheduled: DurableScheduledTask = {
-                    ...task,
-                    status: 'pending',
-                    wakeAt: nextWakeAt,
-                    runCount: nextRunCount,
-                    lastRunAt: currentNow,
-                    updatedAt: currentNow,
-                  };
-                  await kv.putRecord(TASKS_TABLE, rescheduled.id, rescheduled);
-                  tasks.set(rescheduled.id, rescheduled);
-                  fired.push(rescheduled);
-                  hasPendingAlarm = true;
+                        : currentNow + (task.intervalMs ?? 1);
+                  } else {
+                    try {
+                      nextWakeAt = computeNextCronTime(task.cron!, currentNow);
+                    } catch {
+                      nextWakeAt = undefined;
+                    }
+                  }
+                  if (nextWakeAt === undefined) {
+                    const cancelled: DurableScheduledTask = {
+                      ...task,
+                      status: 'cancelled',
+                      runCount: nextRunCount,
+                      lastRunAt: currentNow,
+                      updatedAt: currentNow,
+                    };
+                    await kv.putRecord(TASKS_TABLE, cancelled.id, cancelled);
+                    indexedBackend?.setRecordActive(unitName, TASKS_TABLE, cancelled.id, false);
+                    if (indexedBackend !== undefined) {
+                      tasks.delete(cancelled.id);
+                    } else {
+                      tasks.set(cancelled.id, cancelled);
+                    }
+                    terminalFiredIds.add(cancelled.id);
+                  } else {
+                    const rescheduled: DurableScheduledTask = {
+                      ...task,
+                      status: 'pending',
+                      wakeAt: nextWakeAt,
+                      runCount: nextRunCount,
+                      lastRunAt: currentNow,
+                      updatedAt: currentNow,
+                    };
+                    await kv.putRecord(TASKS_TABLE, rescheduled.id, rescheduled);
+                    tasks.set(rescheduled.id, rescheduled);
+                    fired.push(rescheduled);
+                    hasPendingAlarm = true;
+                  }
                 }
               } else {
                 const nextStatus: DurableScheduledTaskStatus =

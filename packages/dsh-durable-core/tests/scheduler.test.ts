@@ -313,6 +313,30 @@ test('DurableTaskScheduler executes interval and cron recurring tasks across col
   assert.equal(okDelete.status, 200);
   assert.equal((okDelete.body as { cancelled: boolean }).cancelled, true);
 
+  // Updating an existing schedule with maxRuns <= current runCount rejects fail-closed
+  const recurringKeep = await sch2.scheduleInterval(sidA, { key: 'keep', intervalMs: 1_000, maxRuns: 5 });
+  fakeNow += 1_000;
+  await sch2.processDueTasks();
+  await assert.rejects(
+    () => sch2.scheduleInterval(sidA, { key: 'keep', intervalMs: 1_000, maxRuns: 1 }),
+    RangeError,
+  );
+  await sch2.cancelTask(recurringKeep.id);
+
+  // Control-plane DELETE /sessions/:id/schedules/:taskId refuses non-recurring sleep tasks with 404
+  const sleepTask = await sch2.scheduleSleep(sidA, 5_000);
+  const sleepDeleteRes = await dispatchControlPlaneRequest(
+    { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
+    {
+      method: 'DELETE',
+      pathname: `/sessions/${sidA}/schedules/${sleepTask.id}`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(sleepDeleteRes.status, 404);
+  await sch2.cancelTask(sleepTask.id);
+
   await sch2.close();
   await backend2.close();
   await ctx.fiber.dispose();

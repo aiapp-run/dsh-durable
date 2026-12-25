@@ -42,6 +42,7 @@ function getFreePort() {
 const esbuild = resolveBinary('ESBUILD_BIN', 'esbuild');
 const workerd = resolveBinary('WORKERD_BIN', 'workerd');
 const cloudflareDist = join(REPO_ROOT, 'packages', 'dsh-durable', 'dist', 'cloudflare.js');
+const coreDist = join(REPO_ROOT, 'packages', 'dsh-durable', 'dist', 'core.js');
 const browserDist = join(REPO_ROOT, 'packages', 'dsh-durable', 'dist', 'browser.js');
 if (!existsSync(cloudflareDist)) {
   throw new Error(`Missing built cloudflare entrypoint: ${cloudflareDist} (run pnpm build first)`);
@@ -62,7 +63,22 @@ try {
     workerSrc,
     `
 import { DurableObject } from 'cloudflare:workers';
+import { defineDurableEntity } from ${JSON.stringify(coreDist)};
 import { createDshDurableObjectController, createDshDurableWorkerRouter } from ${JSON.stringify(cloudflareDist)};
+
+const IndexedTodo = defineDurableEntity<{ readonly title: string; readonly status: string; readonly tags?: readonly string[] }>({
+  type: 'plugin:app/indexed-todo',
+  version: 1,
+  scope: 'session',
+  parse(raw) {
+    if (typeof raw !== 'object' || raw === null) throw new Error('invalid indexed-todo');
+    return raw as { title: string; status: string; tags?: readonly string[] };
+  },
+  indexes: {
+    status: v => v.status,
+    tag: v => v.tags ?? [],
+  },
+});
 
 const TEST_TOKEN = 'workerd-test-token';
 const TENANT_A_TOKEN = 'tenant-a-token';
@@ -76,6 +92,7 @@ export class TestDurableObject extends DurableObject {
     this.controller = createDshDurableObjectController({
       state: ctx,
       storage: ctx.storage,
+      entities: [IndexedTodo],
       authorize(request) {
         const url = new URL(request.url);
         const header = request.headers.get('authorization');
@@ -1032,11 +1049,85 @@ const mainWorker :Workerd.Worker = (
   assert.ok(wsStats.tasks.storedCount >= 1, 'resolved scheduler tasks must remain persisted in SQLite');
   assert.equal(wsStats.subagents.activeCount, 0, 'completed subagents must be evicted from active working set');
   assert.ok(wsStats.subagents.storedCount >= 1, 'completed subagents must remain persisted in SQLite');
+  assert.equal(wsStats.turns.coldBootMode, 'indexed-active', 'cold boot must use O(active) indexed-active mode for turns');
+  assert.equal(wsStats.turns.coldBootLoadedRows, 2, 'cold boot must load only the 2 non-terminal turns');
+  assert.equal(wsStats.tasks.coldBootMode, 'indexed-active', 'cold boot must use O(active) indexed-active mode for tasks');
+  assert.equal(wsStats.tasks.coldBootLoadedRows, 0, 'cold boot must load 0 terminal tasks');
+  assert.equal(wsStats.subagents.coldBootMode, 'indexed-active', 'cold boot must use O(active) indexed-active mode for subagents');
+  assert.equal(wsStats.subagents.coldBootLoadedRows, 0, 'cold boot must load 0 completed subagents');
 
   const sleepTurnAfterEvict = await (await fetch(`${baseUrl}/sessions/wd-sleep-1/turn`, { headers: authHeaders })).json();
   assert.equal(sleepTurnAfterEvict.turn?.status, 'completed');
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities + Entity-Changelog-CatchUp + WorkingSet-Eviction).');
+  // 19. Recurring interval schedule across DO cold eviction + declarative entity secondary index queries.
+  const recurringCreated = await browserClient.createSchedule('wd-sleep-1', {
+    kind: 'interval',
+    key: 'wd-heartbeat',
+    intervalMs: 60,
+    maxRuns: 2,
+    payload: { ping: true },
+  });
+  assert.equal(recurringCreated.task.kind, 'interval');
+  assert.equal((await fetch(`${baseUrl}/_test/hibernate`, { headers: authHeaders })).status, 200);
+
+  let recurringDone = false;
+  for (let i = 0; i < 60; i += 1) {
+    const tasksList = await browserClient.listTasks('wd-sleep-1');
+    const found = tasksList.tasks.find(t => t.id === recurringCreated.task.id);
+    if (found?.status === 'resolved' && found?.runCount === 2) {
+      recurringDone = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(recurringDone, true, 'recurring interval schedule must fire twice across DO hibernate() and resolve');
+
+  const cancelableSched = await browserClient.createSchedule('wd-sleep-1', {
+    kind: 'interval',
+    key: 'wd-cancel-me',
+    intervalMs: 60_000,
+  });
+  const cancelledSched = await browserClient.cancelSchedule('wd-sleep-1', String(cancelableSched.task.id));
+  assert.equal(cancelledSched.cancelled, true);
+
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/indexed-todo', 'idx-1', {
+    value: { title: 'Open Bug', status: 'open', tags: ['v1', 'urgent'] },
+  });
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/indexed-todo', 'idx-2', {
+    value: { title: 'Done Task', status: 'done', tags: ['v1'] },
+  });
+  const openIndexed = await tenantShardClientA.listEntities('tenant-a:t2', 'plugin:app/indexed-todo', {
+    index: 'status',
+    value: 'open',
+  });
+  assert.deepEqual(
+    openIndexed.entities.map(e => e.entityId),
+    ['idx-1'],
+  );
+  const v1Indexed = await tenantShardClientA.listEntities('tenant-a:t2', 'plugin:app/indexed-todo', {
+    index: 'tag',
+    value: 'v1',
+  });
+  assert.equal(v1Indexed.entities.length, 2);
+
+  await tenantShardClientA.putEntity('tenant-a:t2', 'plugin:app/indexed-todo', 'idx-1', {
+    value: { title: 'Fixed Bug', status: 'done', tags: ['v1'] },
+  });
+  assert.equal(
+    (await tenantShardClientA.listEntities('tenant-a:t2', 'plugin:app/indexed-todo', { index: 'status', value: 'open' })).entities.length,
+    0,
+  );
+  assert.equal(
+    (await tenantShardClientA.listEntities('tenant-a:t2', 'plugin:app/indexed-todo', { index: 'status', value: 'done' })).entities.length,
+    2,
+  );
+  await tenantShardClientA.forkSession('tenant-a:t2', { newSessionId: 'tenant-a:t2-idx-fork', origin: 'side' });
+  assert.equal(
+    (await tenantShardClientA.listEntities('tenant-a:t2-idx-fork', 'plugin:app/indexed-todo', { index: 'status', value: 'done' })).entities.length,
+    2,
+  );
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities + Entity-Changelog-CatchUp + WorkingSet-Eviction + Indexed-Active-ColdBoot + Recurring-Schedules + Entity-Secondary-Indexes).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

@@ -803,7 +803,7 @@ export async function dispatchControlPlaneRequest(
       const taskId = decodeRouteSegment(segments[3]!);
       if (taskId === undefined) return { status: 400, body: { error: 'invalid_task_id' } };
       const existing = scheduler.getTask?.(taskId);
-      if (existing === undefined || existing.sessionId !== sessionId) {
+      if (existing === undefined || existing.sessionId !== sessionId || (existing.kind !== 'interval' && existing.kind !== 'cron')) {
         return { status: 404, body: { error: 'schedule_not_found' } };
       }
       const cancelled = await scheduler.cancelTask(taskId);
