@@ -28,6 +28,10 @@
     "./control-plane-client": {
       "types": "./dist/control-plane-client.d.ts",
       "default": "./dist/control-plane-client.js"
+    },
+    "./sse-client": {
+      "types": "./dist/sse-client.d.ts",
+      "default": "./dist/sse-client.js"
     }
   },
   "dependencies": {

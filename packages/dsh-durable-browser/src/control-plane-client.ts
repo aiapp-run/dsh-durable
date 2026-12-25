@@ -7,6 +7,11 @@ import {
   type DurableSessionClient,
   type DurableSessionClientOptions,
 } from './session-client.ts';
+import {
+  createDurableSseClient,
+  type DurableSseClient,
+  type DurableSseClientOptions,
+} from './sse-client.ts';
 
 export class DurableControlPlaneHttpError extends Error {
   readonly status: number;
@@ -23,6 +28,23 @@ export class DurableControlPlaneHttpError extends Error {
     }
   }
 }
+
+export interface DurableControlPlaneSubscription {
+  getState(): string;
+  getLastSeq(): number;
+  close(): void;
+}
+
+export type DurableControlPlaneSubscribeOptions =
+  | ({
+      readonly transport?: 'ws';
+      readonly afterSeq?: number;
+      readonly wsToken?: string;
+    } & Omit<DurableSessionClientOptions, 'url' | 'initialAfterSeq'>)
+  | ({
+      readonly transport: 'sse';
+      readonly afterSeq?: number;
+    } & Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq'>);
 
 export interface DurableControlPlaneClientOptions {
   readonly baseUrl: string;
@@ -164,6 +186,14 @@ export interface DurableControlPlaneClient {
     sessionId: string,
     options: Omit<DurableSessionClientOptions, 'url'> & { readonly afterSeq?: number; readonly wsToken?: string },
   ): DurableSessionClient;
+  connectSessionSse(
+    sessionId: string,
+    options?: Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq'> & { readonly afterSeq?: number },
+  ): DurableSseClient;
+  subscribeSession(
+    sessionId: string,
+    options?: DurableControlPlaneSubscribeOptions,
+  ): DurableControlPlaneSubscription;
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -329,8 +359,42 @@ export function createDurableControlPlaneClient(
       }
       return createDurableSessionClient({
         ...sessionOptions,
+        ...(afterSeq !== undefined ? { initialAfterSeq: afterSeq } : {}),
         url: wsUrl.toString(),
       });
+    },
+    connectSessionSse(sessionId, sseOptions = {}) {
+      const { afterSeq, ...rest } = sseOptions;
+      const buildSseUrl = (nextSeq: number): string => {
+        const sseUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/events`);
+        sseUrl.searchParams.set('afterSeq', String(nextSeq));
+        return sseUrl.toString();
+      };
+      return createDurableSseClient({
+        ...rest,
+        fetch: rest.fetch ?? fetchImpl,
+        headers: rest.headers ?? options.headers,
+        ...(afterSeq !== undefined ? { initialAfterSeq: afterSeq } : {}),
+        url: buildSseUrl,
+      });
+    },
+    subscribeSession(sessionId, subOptions = {}) {
+      if (subOptions.transport === 'sse') {
+        const { transport: _t, ...sseOpts } = subOptions;
+        const sse = this.connectSessionSse(sessionId, sseOpts);
+        return {
+          getState: () => sse.state,
+          getLastSeq: () => sse.nextSeq,
+          close: () => sse.close(),
+        };
+      }
+      const { transport: _t, ...wsOpts } = subOptions;
+      const ws = this.connectSession(sessionId, wsOpts);
+      return {
+        getState: () => ws.state,
+        getLastSeq: () => ws.nextSeq,
+        close: () => ws.close(),
+      };
     },
   };
 }

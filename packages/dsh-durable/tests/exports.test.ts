@@ -100,6 +100,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
     assert.equal(typeof mod.createIndexedDbKvHandle, 'function');
     assert.equal(typeof mod.createDurableSessionClient, 'function');
     assert.equal(typeof mod.createDurableControlPlaneClient, 'function');
+    assert.equal(typeof mod.createDurableSseClient, 'function');
   }
 
   for (const mod of [nodePkg, distNode]) {
