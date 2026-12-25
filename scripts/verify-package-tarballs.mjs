@@ -84,6 +84,15 @@ try {
     assert.equal(existsSync(join(unpackDir, 'src')), false, `${pkgName} tarball must not include src/`);
     assert.equal(existsSync(join(unpackDir, 'tests')), false, `${pkgName} tarball must not include tests/`);
     assert.equal(existsSync(join(unpackDir, 'dist')), true, `${pkgName} tarball must include dist/`);
+
+    const packedPkg = JSON.parse(readFileSync(join(unpackDir, 'package.json'), 'utf8'));
+    for (const [depName, depSpec] of Object.entries(packedPkg.dependencies ?? {})) {
+      assert.equal(
+        typeof depSpec === 'string' && !depSpec.startsWith('workspace:') && !depSpec.startsWith('file:'),
+        true,
+        `${pkgName} packed dependency "${depName}" must resolve to semver, got "${String(depSpec)}"`,
+      );
+    }
   }
 
   // Link upstream @deepseek-ai/*, @types/node, @cloudflare/workers-types offline.

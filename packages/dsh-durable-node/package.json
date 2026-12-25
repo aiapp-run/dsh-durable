@@ -27,7 +27,7 @@
     }
   },
   "dependencies": {
-    "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core"
+    "@aiapp-dsh/dsh-durable-core": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",

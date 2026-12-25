@@ -18,16 +18,16 @@ importers:
   packages/dsh-durable:
     dependencies:
       '@aiapp-dsh/dsh-durable-browser':
-        specifier: file:../dsh-durable-browser
+        specifier: workspace:*
         version: link:../dsh-durable-browser
       '@aiapp-dsh/dsh-durable-cloudflare':
-        specifier: file:../dsh-durable-cloudflare
+        specifier: workspace:*
         version: link:../dsh-durable-cloudflare
       '@aiapp-dsh/dsh-durable-core':
-        specifier: file:../dsh-durable-core
+        specifier: workspace:*
         version: link:../dsh-durable-core
       '@aiapp-dsh/dsh-durable-node':
-        specifier: file:../dsh-durable-node
+        specifier: workspace:*
         version: link:../dsh-durable-node
     devDependencies:
       '@cloudflare/workers-types':
@@ -58,13 +58,13 @@ importers:
   packages/dsh-durable-browser:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':
-        specifier: file:../dsh-durable-core
+        specifier: workspace:*
         version: link:../dsh-durable-core
 
   packages/dsh-durable-cloudflare:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':
-        specifier: file:../dsh-durable-core
+        specifier: workspace:*
         version: link:../dsh-durable-core
     devDependencies:
       '@cloudflare/workers-types':
@@ -110,7 +110,7 @@ importers:
   packages/dsh-durable-node:
     dependencies:
       '@aiapp-dsh/dsh-durable-core':
-        specifier: file:../dsh-durable-core
+        specifier: workspace:*
         version: link:../dsh-durable-core
     devDependencies:
       '@deepseek-ai/cordis':

@@ -35,7 +35,7 @@
     }
   },
   "dependencies": {
-    "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core"
+    "@aiapp-dsh/dsh-durable-core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

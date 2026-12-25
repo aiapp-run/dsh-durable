@@ -71,10 +71,10 @@
     }
   },
   "dependencies": {
-    "@aiapp-dsh/dsh-durable-core": "file:../dsh-durable-core",
-    "@aiapp-dsh/dsh-durable-cloudflare": "file:../dsh-durable-cloudflare",
-    "@aiapp-dsh/dsh-durable-browser": "file:../dsh-durable-browser",
-    "@aiapp-dsh/dsh-durable-node": "file:../dsh-durable-node"
+    "@aiapp-dsh/dsh-durable-core": "workspace:*",
+    "@aiapp-dsh/dsh-durable-cloudflare": "workspace:*",
+    "@aiapp-dsh/dsh-durable-browser": "workspace:*",
+    "@aiapp-dsh/dsh-durable-node": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
