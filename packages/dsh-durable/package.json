@@ -57,6 +57,10 @@
       "types": "./dist/control-plane.d.ts",
       "default": "./dist/control-plane.js"
     },
+    "./entities": {
+      "types": "./dist/entities.d.ts",
+      "default": "./dist/entities.js"
+    },
     "./cloudflare": {
       "types": "./dist/cloudflare.d.ts",
       "default": "./dist/cloudflare.js"

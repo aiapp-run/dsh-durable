@@ -7,6 +7,7 @@ import type { DurableWsServerFrame } from '@aiapp-dsh/dsh-durable-core/ws-protoc
 
 type SessionEventFrame = Extract<DurableWsServerFrame, { readonly type: 'session/event' }>;
 type SessionDeltaFrame = Extract<DurableWsServerFrame, { readonly type: 'session/delta' }>;
+type EntityUpdateFrame = Extract<DurableWsServerFrame, { readonly type: 'entity/update' }>;
 type SessionId = SessionEventFrame['sessionId'];
 type SessionEvent = SessionEventFrame['event'];
 
@@ -43,6 +44,7 @@ export interface DurableSseClientOptions {
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
   readonly onDelta?: (delta: SessionDeltaFrame) => void;
+  readonly onEntityUpdate?: (update: EntityUpdateFrame) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId?: SessionId) => void;
   readonly onStateChange?: (state: DurableSseClientState) => void;
   readonly onError?: (error: unknown) => void;
@@ -112,6 +114,39 @@ function parseDeltaFrame(raw: unknown): SessionDeltaFrame | undefined {
     step,
     channel,
     delta,
+  };
+}
+
+function parseEntityUpdateFrame(raw: unknown): EntityUpdateFrame | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const sessionId = Reflect.get(raw, 'sessionId');
+  const entityType = Reflect.get(raw, 'entityType');
+  const entityId = Reflect.get(raw, 'entityId');
+  const op = Reflect.get(raw, 'op');
+  const rev = Reflect.get(raw, 'rev');
+  const value = Reflect.get(raw, 'value');
+  if (
+    typeof sessionId !== 'string' ||
+    sessionId.length === 0 ||
+    typeof entityType !== 'string' ||
+    entityType.length === 0 ||
+    typeof entityId !== 'string' ||
+    entityId.length === 0 ||
+    (op !== 'put' && op !== 'delete') ||
+    typeof rev !== 'number' ||
+    !Number.isSafeInteger(rev) ||
+    rev < 0
+  ) {
+    return undefined;
+  }
+  return {
+    type: 'entity/update',
+    sessionId: sessionId as SessionId,
+    entityType,
+    entityId,
+    op,
+    rev,
+    ...(value !== undefined ? { value } : {}),
   };
 }
 
@@ -263,6 +298,13 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
       const delta = parseDeltaFrame(parsed);
       if (delta !== undefined) {
         options.onDelta?.(delta);
+      }
+      return;
+    }
+    if (eventName === 'entity/update') {
+      const update = parseEntityUpdateFrame(parsed);
+      if (update !== undefined) {
+        options.onEntityUpdate?.(update);
       }
       return;
     }

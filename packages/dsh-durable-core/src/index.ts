@@ -17,6 +17,7 @@ export * from './dsh-adapters.ts';
 export * from './session-stream.ts';
 export * from './ws-protocol.ts';
 export * from './control-plane.ts';
+export * from './entities.ts';
 export {
   RELIABILITY_EVENT_KINDS,
   RELIABILITY_JOURNAL_CAPACITY,

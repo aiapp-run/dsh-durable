@@ -11,6 +11,7 @@ import {
   type ControlPlaneAuthResult,
   type ControlPlaneAuthScope,
   type ControlPlaneBodyResult,
+  type DurableEntityStore,
   type DurableObserver,
   type DurablePolicyRuntime,
   type DurableSubagentCoordinator,
@@ -39,6 +40,7 @@ export interface NodeDurableHttpServerOptions {
     readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
       purgeSession?: DurableSubagentCoordinator['purgeSession'];
     };
+    readonly entityStore?: DurableEntityStore;
     readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
@@ -164,7 +166,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
     throw new RangeError(`sseHeartbeatMs must be a positive safe integer, got ${String(sseHeartbeatMs)}`);
   }
 
-  const { sessionPersistence, durableHarness, approvals, policy, scheduler, subagents, observer, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, approvals, policy, scheduler, subagents, entityStore, observer, turnRunner } = options.runtime;
   const activeSse = new Set<{ readonly controller: AbortController; readonly res: ServerResponse }>();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -233,6 +235,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
 
       let unsubscribe: (() => void) | undefined;
       let unsubscribeDeltas: (() => void) | undefined;
+      let unsubscribeEntities: (() => void) | undefined;
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
       const cleanup = (): void => {
         if (heartbeatTimer !== undefined) {
@@ -246,6 +249,8 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         unsubscribe = undefined;
         unsubscribeDeltas?.();
         unsubscribeDeltas = undefined;
+        unsubscribeEntities?.();
+        unsubscribeEntities = undefined;
         activeSse.delete(sseEntry);
         if (!res.writableEnded) {
           res.end();
@@ -281,6 +286,16 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         unsubscribeDeltas = durableHarness.events.subscribeDeltas(sessionId, delta => {
           writeSse('session/delta', delta);
         });
+        unsubscribeEntities = durableHarness.events.subscribeEntityChanges(sessionId, change => {
+          writeSse('entity/update', {
+            sessionId,
+            entityType: change.entityType,
+            entityId: change.entityId,
+            op: change.op,
+            rev: change.rev,
+            ...(change.value !== undefined ? { value: change.value } : {}),
+          });
+        });
         unsubscribe = await durableHarness.events.subscribeWithCatchUp(sessionId, {
           afterSeq,
           signal: controller.signal,
@@ -315,6 +330,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         ...(policy !== undefined ? { policy } : {}),
         ...(scheduler !== undefined ? { scheduler } : {}),
         ...(subagents !== undefined ? { subagents } : {}),
+        ...(entityStore !== undefined ? { entities: entityStore } : {}),
         compact: compactInput =>
           compactSession({
             sessionPersistence,

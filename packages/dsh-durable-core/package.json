@@ -89,6 +89,10 @@
       "types": "./dist/control-plane.d.ts",
       "default": "./dist/control-plane.js"
     },
+    "./entities": {
+      "types": "./dist/entities.d.ts",
+      "default": "./dist/entities.js"
+    },
     "./reliability-host": {
       "types": "./dist/reliability-host.d.ts",
       "default": "./dist/reliability-host.js"

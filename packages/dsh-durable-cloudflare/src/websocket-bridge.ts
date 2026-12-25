@@ -27,7 +27,8 @@ export interface HibernatableSessionBridgeOptions {
   readonly state: Pick<DurableObjectState, 'acceptWebSocket' | 'getWebSockets'>;
   readonly sessionPersistence: SessionPersistence;
   readonly durableHarness?: Pick<DurableHarness, 'subscribe'>;
-  readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll' | 'subscribeAllDeltas'>;
+  readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll' | 'subscribeAllDeltas'> &
+    Partial<Pick<SessionEventStream, 'subscribeAllEntityChanges'>>;
   readonly maxFrameBytes?: number;
 }
 
@@ -348,6 +349,30 @@ export function createHibernatableSessionBridge(
       })
     : undefined;
 
+  const unsubscribeEntities = options.sessionStream?.subscribeAllEntityChanges
+    ? options.sessionStream.subscribeAllEntityChanges(change => {
+        if (change.sessionId === undefined) return;
+        const frame: DurableWsServerFrame = {
+          type: 'entity/update',
+          sessionId: change.sessionId,
+          entityType: change.entityType,
+          entityId: change.entityId,
+          op: change.op,
+          rev: change.rev,
+          ...(change.value !== undefined ? { value: change.value } : {}),
+        };
+        const payload = JSON.stringify(frame);
+        for (const ws of options.state.getWebSockets(sessionTag(change.sessionId))) {
+          if (inFlightBuffers.has(ws)) continue;
+          try {
+            ws.send(payload);
+          } catch {
+            // Ignore closed sockets during broadcast.
+          }
+        }
+      })
+    : undefined;
+
   return {
     attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq = 0): Promise<{ readonly nextSeq: number }> {
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
@@ -439,6 +464,7 @@ export function createHibernatableSessionBridge(
       unsubscribeHarness?.();
       unsubscribeStream?.();
       unsubscribeDeltas?.();
+      unsubscribeEntities?.();
     },
   };
 }

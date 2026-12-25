@@ -7,6 +7,11 @@ import {
 } from '@deepseek-ai/dsh-session-persistence';
 import type { CompactSessionResult } from './compaction.ts';
 import { UnknownToolCallError, type DurablePolicyRuntime } from './durable-policy-plugin.ts';
+import {
+  EntityRevisionConflictError,
+  EntityValidationError,
+  type DurableEntityStore,
+} from './entities.ts';
 import type { DurableHarness } from './harness.ts';
 import type { DurableTaskScheduler } from './scheduler.ts';
 import type { DurableSubagentCoordinator } from './subagent.ts';
@@ -104,6 +109,7 @@ export interface ControlPlaneDeps {
   readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
     purgeSession?: DurableSubagentCoordinator['purgeSession'];
   };
+  readonly entities?: DurableEntityStore;
   readonly compact?: (input: {
     readonly sessionId: SessionId;
     readonly summary: string;
@@ -157,7 +163,7 @@ export async function dispatchControlPlaneRequest(
   deps: ControlPlaneDeps,
   req: ControlPlaneRequest,
 ): Promise<ControlPlaneJsonResponse> {
-  const { sessionPersistence, durableHarness, approvals, policy, turns, scheduler, subagents, compact } = deps;
+  const { sessionPersistence, durableHarness, approvals, policy, turns, scheduler, subagents, entities, compact } = deps;
   const now = deps.now ?? (() => Date.now());
   const segments = req.pathname.split('/').filter(Boolean);
   const method = req.method.toUpperCase();
@@ -248,6 +254,7 @@ export async function dispatchControlPlaneRequest(
         await scheduler?.purgeSession?.(sessionId);
         await subagents?.purgeSession?.(sessionId);
         await approvals?.purgeSession?.(sessionId);
+        await entities?.purgeSession(sessionId);
         try {
           const deleted = await sessionPersistence.deleteSession(sessionId);
           if (!deleted) {
@@ -281,6 +288,134 @@ export async function dispatchControlPlaneRequest(
         return { status: 200, body: { snapshot, events: slice.events } };
       } finally {
         await handle.close();
+      }
+    }
+
+    if (segments.length >= 4 && segments[2] === 'entities') {
+      if (entities === undefined) return { status: 501, body: { error: 'entities_unavailable' } };
+      const entityType = decodeRouteSegment(segments[3]!);
+      if (entityType === undefined) return { status: 400, body: { error: 'invalid_entity_type' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+
+      if (segments.length === 4) {
+        if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+        const rawLimit = req.query['limit'];
+        const limit = rawLimit !== undefined ? parseNonNegativeSafeIntParam(rawLimit, 0) : undefined;
+        if (rawLimit !== undefined && limit === undefined) {
+          return { status: 400, body: { error: 'invalid_limit' } };
+        }
+        try {
+          const list = entities.listRaw({ scope: 'session', sessionId, entityType, limit });
+          return { status: 200, body: { entities: list } };
+        } catch (error) {
+          if (error instanceof EntityValidationError || error instanceof RangeError) {
+            return { status: 400, body: { error: error.message } };
+          }
+          throw error;
+        }
+      }
+
+      if (segments.length === 5) {
+        const entityId = decodeRouteSegment(segments[4]!);
+        if (entityId === undefined) return { status: 400, body: { error: 'invalid_entity_id' } };
+
+        if (method === 'GET') {
+          try {
+            const entity = entities.getRaw({ scope: 'session', sessionId, entityType, entityId });
+            if (entity === undefined) return { status: 404, body: { error: 'entity_not_found' } };
+            return { status: 200, body: { entity } };
+          } catch (error) {
+            if (error instanceof EntityValidationError) return { status: 400, body: { error: error.message } };
+            throw error;
+          }
+        }
+
+        if (method === 'PUT') {
+          const body = await req.readJsonBody();
+          if (!body.ok) return { status: body.status, body: { error: body.error } };
+          const value = Reflect.get(body.value, 'value');
+          if (value === undefined) return { status: 400, body: { error: 'missing_entity_value' } };
+          const expectedRevRaw = Reflect.get(body.value, 'expectedRev');
+          if (
+            expectedRevRaw !== undefined &&
+            (typeof expectedRevRaw !== 'number' || !Number.isSafeInteger(expectedRevRaw) || expectedRevRaw < 0)
+          ) {
+            return { status: 400, body: { error: 'invalid_expected_rev' } };
+          }
+          const pluginEventRaw = Reflect.get(body.value, 'pluginEvent');
+          let pluginEvent: { readonly type: string; readonly data: unknown } | undefined;
+          if (pluginEventRaw !== undefined) {
+            if (typeof pluginEventRaw !== 'object' || pluginEventRaw === null || Array.isArray(pluginEventRaw)) {
+              return { status: 400, body: { error: 'invalid_plugin_event' } };
+            }
+            const evType = Reflect.get(pluginEventRaw, 'type');
+            if (typeof evType !== 'string' || evType.length === 0) {
+              return { status: 400, body: { error: 'invalid_plugin_event' } };
+            }
+            pluginEvent = { type: evType, data: Reflect.get(pluginEventRaw, 'data') };
+          }
+          try {
+            const saved = await entities.putRaw({
+              scope: 'session',
+              sessionId,
+              entityType,
+              entityId,
+              value,
+              ...(expectedRevRaw !== undefined ? { expectedRev: expectedRevRaw } : {}),
+              ...(pluginEvent !== undefined ? { pluginEvent } : {}),
+            });
+            return { status: 200, body: saved };
+          } catch (error) {
+            if (error instanceof EntityRevisionConflictError) {
+              return {
+                status: 409,
+                body: { error: 'revision_conflict', expectedRev: error.expectedRev, actualRev: error.actualRev },
+              };
+            }
+            if (error instanceof SessionAlreadyOwnedError) {
+              return { status: 409, body: { error: 'session_busy' } };
+            }
+            if (error instanceof EntityValidationError || error instanceof RangeError) {
+              return { status: 400, body: { error: error.message } };
+            }
+            throw error;
+          }
+        }
+
+        if (method === 'DELETE') {
+          const expectedRevQuery = req.query['expectedRev'];
+          let expectedRev: number | undefined;
+          if (expectedRevQuery !== undefined) {
+            expectedRev = parseNonNegativeSafeIntParam(expectedRevQuery, 0);
+            if (expectedRev === undefined) return { status: 400, body: { error: 'invalid_expected_rev' } };
+          }
+          try {
+            const deleted = await entities.deleteRaw({
+              scope: 'session',
+              sessionId,
+              entityType,
+              entityId,
+              ...(expectedRev !== undefined ? { expectedRev } : {}),
+            });
+            if (!deleted) return { status: 404, body: { error: 'entity_not_found' } };
+            return { status: 200, body: { deleted: true, entityType, entityId } };
+          } catch (error) {
+            if (error instanceof EntityRevisionConflictError) {
+              return {
+                status: 409,
+                body: { error: 'revision_conflict', expectedRev: error.expectedRev, actualRev: error.actualRev },
+              };
+            }
+            if (error instanceof EntityValidationError || error instanceof RangeError) {
+              return { status: 400, body: { error: error.message } };
+            }
+            throw error;
+          }
+        }
+        return { status: 405, body: { error: 'method_not_allowed' } };
       }
     }
 

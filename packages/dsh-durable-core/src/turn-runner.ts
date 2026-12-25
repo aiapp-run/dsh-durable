@@ -16,6 +16,7 @@ type JsonValue = Exclude<ToolExecutionResult['value'], undefined>;
 import { compactOpenSessionHandle, computeActiveSurfaceSeqs } from './compaction.ts';
 import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
+import type { DurableEntityStore, DurableEntityTx } from './entities.ts';
 import type { DurableHarness } from './harness.ts';
 import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
@@ -114,7 +115,7 @@ export type DurableTurnToolSuspension =
   | { readonly kind: 'wait_for_event'; readonly eventKey: string; readonly timeoutMs?: number; readonly taskId?: string };
 
 export type DurableTurnToolExecuteOutcome =
-  | ToolExecutionResult
+  | (ToolExecutionResult & { readonly applyEntities?: (tx: DurableEntityTx) => void })
   | { readonly suspended: true; readonly suspension: DurableTurnToolSuspension };
 
 export interface DurableTurnToolExecutor {
@@ -245,6 +246,7 @@ export interface DurableTurnRunnerOptions {
   readonly durableHarness: DurableHarness;
   readonly policy: Pick<DurablePolicyRuntime, 'requests' | 'toolReplay' | 'reconcilers' | 'reconcileToolCall'>;
   readonly approvals: DurableToolApprovalLedger;
+  readonly entityStore?: DurableEntityStore;
   readonly model: DurableTurnModelAdapter;
   readonly tools: DurableTurnToolExecutor;
   readonly requireApproval?: DurableTurnApprovalDecider;
@@ -1175,7 +1177,20 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       const toolEnd = now();
       await options.policy.toolReplay.recordResult(call.callId, execResult);
       const ev = buildToolResultEvent(seqRef.value++, toolEnd, current.turn, current.step, call.callId, execResult);
-      await appendAndFlush(handle, [ev]);
+      const applyEntities = execResult.applyEntities;
+      if (applyEntities !== undefined && options.entityStore !== undefined) {
+        const committed = await options.entityStore.commit(
+          { sessionId, allowActiveWriteHandle: true },
+          tx => {
+            applyEntities(tx);
+            tx.appendSessionEvents([['tool/result', ev.data, { surfaceOp: 'append' }]]);
+          },
+        );
+        const sessionEvents = committed.committedEvents.filter((e): e is SessionEvent => !e.type.startsWith('plugin:'));
+        options.durableHarness.events.publish(sessionId, sessionEvents);
+      } else {
+        await appendAndFlush(handle, [ev]);
+      }
       emitDurableTrace(options.observer, {
         kind: 'tool_execute',
         sessionId,

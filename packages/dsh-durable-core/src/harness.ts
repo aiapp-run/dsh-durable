@@ -10,6 +10,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
+import type { DurableEntityStore } from './entities.ts';
 import { createSessionEventStream, type SessionEventStream } from './session-stream.ts';
 import type { DurableToolApprovalLedger } from './tool-approval.ts';
 
@@ -71,6 +72,7 @@ export interface DurableHarnessDeps {
   readonly sessionPersistence: SessionPersistence;
   readonly policy: Pick<DurablePolicyRuntime, 'requests' | 'toolReplay' | 'reconcilers' | 'reconcileToolCall'>;
   readonly approvals: DurableToolApprovalLedger;
+  readonly entityStore?: Pick<DurableEntityStore, 'forkSessionEntities'>;
   readonly now?: () => number;
 }
 
@@ -252,6 +254,7 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
           events: seedEvents,
         },
       });
+      await deps.entityStore?.forkSessionEntities(input.sourceSessionId, input.newSessionId);
 
       emit({
         kind: 'session_forked',

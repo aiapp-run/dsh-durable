@@ -75,6 +75,8 @@ export default {
   fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const router = createDshDurableWorkerRouter({
       namespace: env.DSH_DURABLE,
+      // Shard by tenant/user so all sessions, subagents, and entities of a tenant share one SQLite ACID domain.
+      shardStrategy: 'tenant',
       authorize: req => authorizeRequest(req, env.DSH_DURABLE_AUTH_TOKEN),
     });
     return router(request);

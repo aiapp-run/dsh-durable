@@ -11,6 +11,7 @@ import {
 
 type SessionEventFrame = Extract<DurableWsServerFrame, { readonly type: 'session/event' }>;
 type SessionDeltaFrame = Extract<DurableWsServerFrame, { readonly type: 'session/delta' }>;
+type EntityUpdateFrame = Extract<DurableWsServerFrame, { readonly type: 'entity/update' }>;
 type SessionId = SessionEventFrame['sessionId'];
 type SessionEvent = SessionEventFrame['event'];
 
@@ -38,6 +39,7 @@ export interface DurableSessionClientOptions {
   readonly heartbeatTimeoutMs?: number;
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
   readonly onDelta?: (delta: SessionDeltaFrame) => void;
+  readonly onEntityUpdate?: (update: EntityUpdateFrame) => void;
   readonly onPresence?: (clients: readonly DurablePresenceClient[], sessionId: SessionId) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId: SessionId) => void;
   readonly onHarnessEvent?: (event: DurableHarnessEvent) => void;
@@ -322,6 +324,14 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
         case 'presence/update': {
           try {
             options.onPresence?.(parsed.frame.clients, parsed.frame.sessionId);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+        case 'entity/update': {
+          try {
+            options.onEntityUpdate?.(parsed.frame);
           } catch {
             // Isolate observer faults.
           }

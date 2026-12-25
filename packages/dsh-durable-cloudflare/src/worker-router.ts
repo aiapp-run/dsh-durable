@@ -16,9 +16,12 @@ export interface DurableObjectNamespaceLike {
   get(id: unknown): DurableObjectStubLike;
 }
 
+export type DshDurableShardStrategy = 'session' | 'tenant' | 'workspace';
+
 export interface DshDurableWorkerRouterOptions {
   readonly namespace: DurableObjectNamespaceLike;
   readonly authorize?: (request: Request) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
+  readonly shardStrategy?: DshDurableShardStrategy;
   readonly maxBodyBytes?: number;
   readonly forwardHealth?: boolean;
   readonly defaultShardKey?: string;
@@ -127,11 +130,57 @@ async function readBoundedBytes(
   return { ok: true, bytes: merged };
 }
 
-function defaultShardKeyForSession(sessionId: string, authScope: ControlPlaneAuthScope | undefined): string {
-  if (authScope?.tenantId !== undefined && authScope.tenantId.length > 0) {
-    return `${authScope.tenantId}:session:${sessionId}`;
+function resolveShardKeyForRequest(
+  options: DshDurableWorkerRouterOptions,
+  input: {
+    readonly sessionId?: string;
+    readonly auth?: ControlPlaneAuthScope;
+    readonly request: Request;
+    readonly url: URL;
+  },
+): { readonly ok: true; readonly shardKey: string } | { readonly ok: false; readonly status: number; readonly error: string } {
+  const custom = options.resolveShardKey?.(input);
+  if (custom !== undefined && custom.length > 0) {
+    return { ok: true, shardKey: custom };
   }
-  return `session:${sessionId}`;
+  const strategy = options.shardStrategy ?? 'session';
+  if (strategy === 'tenant') {
+    if (input.auth?.tenantId !== undefined && input.auth.tenantId.length > 0) {
+      return { ok: true, shardKey: `tenant:${input.auth.tenantId}` };
+    }
+    if (input.sessionId !== undefined) {
+      return { ok: true, shardKey: `session:${input.sessionId}` };
+    }
+    if (options.defaultShardKey !== undefined && options.defaultShardKey.length > 0) {
+      return { ok: true, shardKey: options.defaultShardKey };
+    }
+    return { ok: false, status: 400, error: 'shard_key_required' };
+  }
+  if (strategy === 'workspace') {
+    const rawWorkspace = input.request.headers.get('x-dsh-workspace-id') ?? input.url.searchParams.get('workspaceId');
+    if (rawWorkspace === null || rawWorkspace.length === 0) {
+      return { ok: false, status: 400, error: 'workspace_id_required' };
+    }
+    if (!validateRouterSessionId(rawWorkspace)) {
+      return { ok: false, status: 400, error: 'invalid_workspace_id' };
+    }
+    const key =
+      input.auth?.tenantId !== undefined && input.auth.tenantId.length > 0
+        ? `workspace:${input.auth.tenantId}:${rawWorkspace}`
+        : `workspace:${rawWorkspace}`;
+    return { ok: true, shardKey: key };
+  }
+  if (input.sessionId !== undefined) {
+    const key =
+      input.auth?.tenantId !== undefined && input.auth.tenantId.length > 0
+        ? `${input.auth.tenantId}:session:${input.sessionId}`
+        : `session:${input.sessionId}`;
+    return { ok: true, shardKey: key };
+  }
+  if (options.defaultShardKey !== undefined && options.defaultShardKey.length > 0) {
+    return { ok: true, shardKey: options.defaultShardKey };
+  }
+  return { ok: false, status: 400, error: 'shard_key_required' };
 }
 
 /**
@@ -190,10 +239,11 @@ export function createDshDurableWorkerRouter(
       if (!isSessionAuthorized(authScope, sessionId)) {
         return jsonResponse(403, { error: 'forbidden' });
       }
-      const shardKey =
-        options.resolveShardKey?.({ sessionId, auth: authScope, request, url }) ??
-        defaultShardKeyForSession(sessionId, authScope);
-      return forwardToShard(shardKey, request);
+      const resolved = resolveShardKeyForRequest(options, { sessionId, auth: authScope, request, url });
+      if (!resolved.ok) {
+        return jsonResponse(resolved.status, { error: resolved.error });
+      }
+      return forwardToShard(resolved.shardKey, request);
     }
 
     if (segments.length === 1 && segments[0] === 'sessions' && method === 'POST') {
@@ -223,15 +273,16 @@ export function createDshDurableWorkerRouter(
       if (!isSessionAuthorized(authScope, idRaw)) {
         return jsonResponse(403, { error: 'forbidden' });
       }
-      const shardKey =
-        options.resolveShardKey?.({ sessionId: idRaw, auth: authScope, request, url }) ??
-        defaultShardKeyForSession(idRaw, authScope);
+      const resolved = resolveShardKeyForRequest(options, { sessionId: idRaw, auth: authScope, request, url });
+      if (!resolved.ok) {
+        return jsonResponse(resolved.status, { error: resolved.error });
+      }
       const forwarded = new Request(request.url, {
         method: request.method,
         headers: request.headers,
         body: text,
       });
-      return forwardToShard(shardKey, forwarded);
+      return forwardToShard(resolved.shardKey, forwarded);
     }
 
     const explicitSession = request.headers.get('x-dsh-session-id') ?? url.searchParams.get('sessionId');
@@ -242,16 +293,17 @@ export function createDshDurableWorkerRouter(
       if (!isSessionAuthorized(authScope, explicitSession)) {
         return jsonResponse(403, { error: 'forbidden' });
       }
-      const shardKey =
-        options.resolveShardKey?.({ sessionId: explicitSession, auth: authScope, request, url }) ??
-        defaultShardKeyForSession(explicitSession, authScope);
-      return forwardToShard(shardKey, request);
+      const resolved = resolveShardKeyForRequest(options, { sessionId: explicitSession, auth: authScope, request, url });
+      if (!resolved.ok) {
+        return jsonResponse(resolved.status, { error: resolved.error });
+      }
+      return forwardToShard(resolved.shardKey, request);
     }
 
-    const customShardKey = options.resolveShardKey?.({ auth: authScope, request, url }) ?? options.defaultShardKey;
-    if (customShardKey !== undefined && customShardKey.length > 0) {
-      return forwardToShard(customShardKey, request);
+    const resolved = resolveShardKeyForRequest(options, { auth: authScope, request, url });
+    if (!resolved.ok) {
+      return jsonResponse(resolved.status, { error: resolved.error });
     }
-    return jsonResponse(400, { error: 'shard_key_required' });
+    return forwardToShard(resolved.shardKey, request);
   };
 }

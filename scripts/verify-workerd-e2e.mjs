@@ -282,6 +282,28 @@ export default {
       });
       return router(strippedReq);
     }
+    if (url.pathname === '/tenant-routed' || url.pathname.startsWith('/tenant-routed/')) {
+      const strippedUrl = new URL(request.url);
+      strippedUrl.pathname = url.pathname.slice('/tenant-routed'.length) || '/';
+      const strippedReq = new Request(strippedUrl.toString(), request);
+      const router = createDshDurableWorkerRouter({
+        namespace: env.DO as never,
+        shardStrategy: 'tenant',
+        authorize(req) {
+          const u = new URL(req.url);
+          const h = req.headers.get('authorization');
+          const qt = u.searchParams.get('token');
+          if (h === 'Bearer ' + TENANT_A_TOKEN || qt === TENANT_A_TOKEN) {
+            return { ok: true, tenantId: 'tenant-a' };
+          }
+          if (h === 'Bearer ' + TENANT_B_TOKEN || qt === TENANT_B_TOKEN) {
+            return { ok: true, tenantId: 'tenant-b' };
+          }
+          return { ok: false, status: 401, error: 'unauthorized' };
+        },
+      });
+      return router(strippedReq);
+    }
     const id = env.DO.idFromName('singleton');
     return env.DO.get(id).fetch(request);
   },
@@ -842,7 +864,74 @@ const mainWorker :Workerd.Worker = (
   ).status;
   assert.equal(delSecondStatus, 404);
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403).');
+  // 17. Tenant-sharded Worker router (/tenant-routed) + DurableEntityStore atomic commit + WS entity/update + CAS 409 + fork + purge.
+  const tenantShardClientA = createDurableControlPlaneClient({
+    baseUrl: `${baseUrl}/tenant-routed`,
+    headers: { authorization: 'Bearer tenant-a-token' },
+  });
+  await tenantShardClientA.createSession({ id: 'tenant-a:t1', createdAt: 3700 });
+  await tenantShardClientA.createSession({ id: 'tenant-a:t2', createdAt: 3701 });
+
+  const tInst1 = await (
+    await fetch(`${baseUrl}/tenant-routed/sessions/tenant-a:t1/_test/instance-id`, {
+      headers: { authorization: 'Bearer tenant-a-token' },
+    })
+  ).json();
+  const tInst2 = await (
+    await fetch(`${baseUrl}/tenant-routed/sessions/tenant-a:t2/_test/instance-id`, {
+      headers: { authorization: 'Bearer tenant-a-token' },
+    })
+  ).json();
+  const tInstB = await (
+    await fetch(`${baseUrl}/tenant-routed/sessions/tenant-b:b1/_test/instance-id`, {
+      headers: { authorization: 'Bearer tenant-b-token' },
+    })
+  ).json();
+  assert.equal(tInst1.instanceId, tInst2.instanceId, 'tenant shardStrategy must route same tenant sessions to one DO');
+  assert.notEqual(tInst1.instanceId, tInstB.instanceId, 'distinct tenants must route to distinct DOs');
+
+  const entityUpdates = [];
+  const entityWs = tenantShardClientA.connectSession('tenant-a:t1', {
+    afterSeq: 0,
+    wsToken: 'tenant-a-token',
+    reconnect: false,
+    onEntityUpdate(u) {
+      entityUpdates.push(u);
+    },
+  });
+  await new Promise(r => setTimeout(r, 80));
+
+  const savedEnt = await tenantShardClientA.putEntity('tenant-a:t1', 'plugin:app/todo', 'todo-1', {
+    value: { title: 'Workerd Entity', done: false },
+    pluginEvent: { type: 'plugin:app/todo-created', data: { id: 'todo-1' } },
+  });
+  assert.equal(savedEnt.entity.rev, 1);
+  assert.equal(savedEnt.committedEvents.length, 1);
+
+  for (let i = 0; i < 30; i += 1) {
+    if (entityUpdates.length >= 1) break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(entityUpdates.length, 1);
+  assert.equal(entityUpdates[0].entityId, 'todo-1');
+  assert.equal(entityUpdates[0].op, 'put');
+  entityWs.close();
+
+  // CAS conflict returns 409
+  const conflictRes = await fetch(`${baseUrl}/tenant-routed/sessions/tenant-a:t1/entities/plugin:app%2Ftodo/todo-1`, {
+    method: 'PUT',
+    headers: { authorization: 'Bearer tenant-a-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ value: { title: 'Stale', done: true }, expectedRev: 99 }),
+  });
+  assert.equal(conflictRes.status, 409);
+
+  // Fork copies entities to child session, DELETE purges entities
+  await tenantShardClientA.forkSession('tenant-a:t1', { newSessionId: 'tenant-a:t1-fork', origin: 'side' });
+  const forkedEnt = await tenantShardClientA.getEntity('tenant-a:t1-fork', 'plugin:app/todo', 'todo-1');
+  assert.deepEqual(forkedEnt.entity.value, { title: 'Workerd Entity', done: false });
+  await tenantShardClientA.deleteSession('tenant-a:t1');
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403 + Transactional-Entities).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

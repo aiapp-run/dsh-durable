@@ -1,5 +1,6 @@
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
+import type { DurableEntityChange } from './entities.ts';
 
 export interface SessionEventSubscriberOptions {
   readonly afterSeq?: number;
@@ -19,6 +20,7 @@ export interface SessionDeltaEvent {
 }
 
 export type SessionDeltaListener = (delta: SessionDeltaEvent) => void;
+export type SessionEntityChangeListener = (change: DurableEntityChange) => void;
 
 export interface SessionEventStream {
   publish(sessionId: SessionId, events: readonly SessionEvent[]): void;
@@ -28,6 +30,9 @@ export interface SessionEventStream {
   publishDelta(delta: SessionDeltaEvent): void;
   subscribeDeltas(sessionId: SessionId, listener: SessionDeltaListener): () => void;
   subscribeAllDeltas(listener: SessionDeltaListener): () => void;
+  publishEntityChange(change: DurableEntityChange): void;
+  subscribeEntityChanges(sessionId: SessionId, listener: SessionEntityChangeListener): () => void;
+  subscribeAllEntityChanges(listener: SessionEntityChangeListener): () => void;
 }
 
 interface SubscriberEntry {
@@ -57,6 +62,8 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
   const globalListeners = new Set<GlobalSessionEventListener>();
   const deltaListenersBySession = new Map<SessionId, Set<SessionDeltaListener>>();
   const globalDeltaListeners = new Set<SessionDeltaListener>();
+  const entityListenersBySession = new Map<SessionId, Set<SessionEntityChangeListener>>();
+  const globalEntityListeners = new Set<SessionEntityChangeListener>();
 
   const removeEntry = (sessionId: SessionId, entry: SubscriberEntry): void => {
     entry.unsubscribed = true;
@@ -151,6 +158,52 @@ export function createSessionEventStream(sessionPersistence: SessionPersistence)
       globalDeltaListeners.add(listener);
       return () => {
         globalDeltaListeners.delete(listener);
+      };
+    },
+
+    publishEntityChange(change: DurableEntityChange): void {
+      if (change.sessionId !== undefined) {
+        const set = entityListenersBySession.get(change.sessionId);
+        if (set && set.size > 0) {
+          for (const listener of [...set]) {
+            try {
+              listener(change);
+            } catch {
+              // Isolate entity subscriber faults.
+            }
+          }
+        }
+      }
+      for (const listener of [...globalEntityListeners]) {
+        try {
+          listener(change);
+        } catch {
+          // Isolate global entity listener faults.
+        }
+      }
+    },
+
+    subscribeEntityChanges(sessionId: SessionId, listener: SessionEntityChangeListener): () => void {
+      let set = entityListenersBySession.get(sessionId);
+      if (!set) {
+        set = new Set();
+        entityListenersBySession.set(sessionId, set);
+      }
+      set.add(listener);
+      return () => {
+        const current = entityListenersBySession.get(sessionId);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) {
+          entityListenersBySession.delete(sessionId);
+        }
+      };
+    },
+
+    subscribeAllEntityChanges(listener: SessionEntityChangeListener): () => void {
+      globalEntityListeners.add(listener);
+      return () => {
+        globalEntityListeners.delete(listener);
       };
     },
 

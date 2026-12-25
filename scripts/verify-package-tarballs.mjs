@@ -137,6 +137,7 @@ import * as dshAdapters from '@aiapp-dsh/dsh-durable/dsh-adapters';
 import * as sessionStream from '@aiapp-dsh/dsh-durable/session-stream';
 import * as wsProtocol from '@aiapp-dsh/dsh-durable/ws-protocol';
 import * as controlPlane from '@aiapp-dsh/dsh-durable/control-plane';
+import * as entities from '@aiapp-dsh/dsh-durable/entities';
 import * as cloudflare from '@aiapp-dsh/dsh-durable/cloudflare';
 import * as browser from '@aiapp-dsh/dsh-durable/browser';
 import * as nodeRt from '@aiapp-dsh/dsh-durable/node';
@@ -157,6 +158,8 @@ void [
   sessionStream.createSessionEventStream,
   wsProtocol.parseServerWsFrame,
   controlPlane.dispatchControlPlaneRequest,
+  entities.createDurableEntityStore,
+  entities.defineDurableEntity,
   cloudflare.createDshDurableWorkerRouter,
   browser.createDurableControlPlaneClient,
   nodeRt.createNodeDurableRuntime,

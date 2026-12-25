@@ -90,3 +90,50 @@ test('createDshDurableWorkerRouter shards by sessionId, enforces tenant 403, and
   assert.equal(seenShards.at(-1)?.shardKey, 'tenant-a:session:tenant-a:s1');
   assert.equal(seenShards.at(-1)?.upgrade, 'websocket');
 });
+
+test('createDshDurableWorkerRouter supports tenant and workspace shardStrategy', async () => {
+  const mkRouter = (shardStrategy: 'tenant' | 'workspace') =>
+    createDshDurableWorkerRouter({
+      shardStrategy,
+      namespace: {
+        idFromName: name => name,
+        get: id => ({
+          async fetch() {
+            return new Response(JSON.stringify({ shard: id }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        }),
+      },
+      authorize(req) {
+        const token = req.headers.get('authorization');
+        if (token === 'Bearer token-a') return { ok: true, tenantId: 'tenant-a' };
+        return { ok: false, status: 401, error: 'unauthorized' };
+      },
+    });
+
+  const tenantRouter = mkRouter('tenant');
+  const t1 = (await (
+    await tenantRouter(new Request('https://example.com/sessions/tenant-a:s1', { headers: { authorization: 'Bearer token-a' } }))
+  ).json()) as { shard: string };
+  const t2 = (await (
+    await tenantRouter(new Request('https://example.com/sessions/tenant-a:s2', { headers: { authorization: 'Bearer token-a' } }))
+  ).json()) as { shard: string };
+  assert.equal(t1.shard, 'tenant:tenant-a');
+  assert.equal(t2.shard, 'tenant:tenant-a');
+
+  const wsRouter = mkRouter('workspace');
+  assert.equal(
+    (await wsRouter(new Request('https://example.com/sessions/tenant-a:s1', { headers: { authorization: 'Bearer token-a' } }))).status,
+    400,
+  );
+  const w1 = (await (
+    await wsRouter(
+      new Request('https://example.com/sessions/tenant-a:s1', {
+        headers: { authorization: 'Bearer token-a', 'x-dsh-workspace-id': 'ws-99' },
+      }),
+    )
+  ).json()) as { shard: string };
+  assert.equal(w1.shard, 'workspace:tenant-a:ws-99');
+});

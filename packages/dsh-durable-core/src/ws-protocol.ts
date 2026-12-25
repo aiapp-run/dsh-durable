@@ -38,6 +38,15 @@ export type DurableWsServerFrame =
       readonly delta: string;
     }
   | { readonly type: 'presence/update'; readonly sessionId: SessionId; readonly clients: readonly DurablePresenceClient[] }
+  | {
+      readonly type: 'entity/update';
+      readonly sessionId: SessionId;
+      readonly entityType: string;
+      readonly entityId: string;
+      readonly op: 'put' | 'delete';
+      readonly rev: number;
+      readonly value?: unknown;
+    }
   | { readonly type: 'harness/event'; readonly event: DurableHarnessEvent }
   | { readonly type: 'error'; readonly code: DurableWsErrorCode; readonly message: string };
 
@@ -328,6 +337,36 @@ export function parseServerWsFrame(
         step,
         channel,
         delta,
+      },
+    };
+  }
+
+  if (type === 'entity/update') {
+    const sessionId = Reflect.get(json.record, 'sessionId');
+    const entityType = Reflect.get(json.record, 'entityType');
+    const entityId = Reflect.get(json.record, 'entityId');
+    const op = Reflect.get(json.record, 'op');
+    const rev = Reflect.get(json.record, 'rev');
+    const value = Reflect.get(json.record, 'value');
+    if (
+      !isNonEmptyString(sessionId) ||
+      !isNonEmptyString(entityType) ||
+      !isNonEmptyString(entityId) ||
+      (op !== 'put' && op !== 'delete') ||
+      !isNonNegativeSafeInt(rev)
+    ) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid entity/update frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'entity/update',
+        sessionId: sessionId as SessionId,
+        entityType,
+        entityId,
+        op,
+        rev,
+        ...(value !== undefined ? { value } : {}),
       },
     };
   }

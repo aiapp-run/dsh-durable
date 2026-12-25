@@ -10,6 +10,7 @@ import {
   type ControlPlaneAuthResult,
   type ControlPlaneAuthScope,
   type ControlPlaneBodyResult,
+  type DurableEntityStore,
   type DurableObserver,
   type DurablePolicyRuntime,
   type DurableSubagentCoordinator,
@@ -38,6 +39,7 @@ export interface DshDurableObjectFetchHandlerOptions {
     readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
       purgeSession?: DurableSubagentCoordinator['purgeSession'];
     };
+    readonly entityStore?: DurableEntityStore;
     readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
@@ -177,7 +179,7 @@ export function createDshDurableObjectFetchHandler(
     options.createUpgradeResponse ??
     ((client: CfWebSocket) => new Response(null, Object.assign({ status: 101 }, { webSocket: client })));
 
-  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, subagents, observer, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, subagents, entityStore, observer, turnRunner } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
     let authScope: ControlPlaneAuthScope | undefined;
@@ -254,6 +256,7 @@ export function createDshDurableObjectFetchHandler(
         ...(policy !== undefined ? { policy } : {}),
         ...(scheduler !== undefined ? { scheduler } : {}),
         ...(subagents !== undefined ? { subagents } : {}),
+        ...(entityStore !== undefined ? { entities: entityStore } : {}),
         compact: compactInput =>
           compactSession({
             sessionPersistence,

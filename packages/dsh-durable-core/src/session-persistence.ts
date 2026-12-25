@@ -363,6 +363,11 @@ export class DurableSessionPersistence extends SessionPersistence {
     return rows.map(row => toSnapshot(this.instanceId, row));
   }
 
+  /** Returns whether a write handle currently owns {@link id}. */
+  isWriteOwned(id: SessionId): boolean {
+    return this.writeOwners.has(id);
+  }
+
   /**
    * Delete a session header and all of its stored events atomically.
    * Throws {@link SessionAlreadyOwnedError} if a write handle is currently open.

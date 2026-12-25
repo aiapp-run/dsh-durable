@@ -6,12 +6,15 @@ import {
   DurableScheduleClock,
   DurableSessionPersistence,
   DurableStorageBackend,
+  createDurableEntityStore,
   createDurableHarness,
   createDurableSubagentCoordinator,
   createDurableTaskScheduler,
   createDurableToolApprovalLedger,
   createDurableTurnRunner,
   type DurableAlarmHandle,
+  type DurableEntityDefinition,
+  type DurableEntityStore,
   type DurableHarness,
   type DurableKvHandle,
   type DurableObserver,
@@ -58,6 +61,7 @@ export interface NodeDurableRuntimeOptions {
     readonly unitName?: string;
   };
   readonly turns?: NodeDurableTurnsConfig;
+  readonly entities?: readonly DurableEntityDefinition<unknown>[];
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
   readonly observer?: DurableObserver;
   readonly now?: () => number;
@@ -72,6 +76,7 @@ export interface NodeDurableRuntime {
   readonly credentials: DurableCredentials;
   readonly policy: DurablePolicyService;
   readonly approvals: DurableToolApprovalLedger;
+  readonly entityStore: DurableEntityStore;
   readonly durableHarness: DurableHarness;
   readonly scheduler: DurableTaskScheduler;
   readonly subagents: DurableSubagentCoordinator;
@@ -181,12 +186,30 @@ export async function createNodeDurableRuntime(
     );
     await approvals.open();
 
+    let durableHarnessRef: DurableHarness | undefined;
+    const entityStore = createDurableEntityStore({
+      storage: sql,
+      ...(options.entities !== undefined ? { definitions: options.entities } : {}),
+      isSessionWriteOwned: id => sessionPersistence.isWriteOwned(id),
+      onSessionEvents: (sid, evs) => {
+        durableHarnessRef?.events.publish(sid, evs);
+      },
+      onEntityChanges: changes => {
+        for (const ch of changes) {
+          durableHarnessRef?.events.publishEntityChange(ch);
+        }
+      },
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+
     const durableHarness = createDurableHarness({
       sessionPersistence,
       policy: ctx.durablePolicy,
       approvals,
+      entityStore,
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
+    durableHarnessRef = durableHarness;
 
     scheduler = createDurableTaskScheduler({
       backend,
@@ -270,6 +293,7 @@ export async function createNodeDurableRuntime(
         durableHarness,
         policy: ctx.durablePolicy,
         approvals,
+        entityStore,
         model: options.turns.model,
         tools: options.turns.tools,
         clock,
@@ -331,6 +355,7 @@ export async function createNodeDurableRuntime(
       credentials,
       policy: ctx.durablePolicy,
       approvals,
+      entityStore,
       durableHarness,
       scheduler,
       subagents,

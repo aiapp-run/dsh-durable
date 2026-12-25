@@ -76,6 +76,36 @@ export interface DurableControlPlaneClient {
     sessionId: string,
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly deleted: boolean; readonly sessionId: string }>;
+  listEntities(
+    sessionId: string,
+    entityType: string,
+    query?: { readonly limit?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entities: readonly Record<string, unknown>[] }>;
+  getEntity(
+    sessionId: string,
+    entityType: string,
+    entityId: string,
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entity: Record<string, unknown> }>;
+  putEntity(
+    sessionId: string,
+    entityType: string,
+    entityId: string,
+    input: {
+      readonly value: unknown;
+      readonly expectedRev?: number;
+      readonly pluginEvent?: { readonly type: string; readonly data: unknown };
+    },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly entity: Record<string, unknown>; readonly committedEvents: readonly unknown[] }>;
+  deleteEntity(
+    sessionId: string,
+    entityType: string,
+    entityId: string,
+    query?: { readonly expectedRev?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly deleted: boolean; readonly entityType: string; readonly entityId: string }>;
   forkSession(
     sessionId: string,
     input: { readonly newSessionId: string; readonly atSeq?: number; readonly origin?: 'subagent' | 'side' | 'rewind' },
@@ -293,6 +323,44 @@ export function createDurableControlPlaneClient(
     },
     deleteSession(sessionId, callOptions) {
       return requestJson('DELETE', `/sessions/${enc(sessionId)}`, undefined, callOptions);
+    },
+    listEntities(sessionId, entityType, query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      const qs = params.toString();
+      return requestJson(
+        'GET',
+        `/sessions/${enc(sessionId)}/entities/${enc(entityType)}${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
+    },
+    getEntity(sessionId, entityType, entityId, callOptions) {
+      return requestJson(
+        'GET',
+        `/sessions/${enc(sessionId)}/entities/${enc(entityType)}/${enc(entityId)}`,
+        undefined,
+        callOptions,
+      );
+    },
+    putEntity(sessionId, entityType, entityId, input, callOptions) {
+      return requestJson(
+        'PUT',
+        `/sessions/${enc(sessionId)}/entities/${enc(entityType)}/${enc(entityId)}`,
+        input,
+        callOptions,
+      );
+    },
+    deleteEntity(sessionId, entityType, entityId, query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.expectedRev !== undefined) params.set('expectedRev', String(query.expectedRev));
+      const qs = params.toString();
+      return requestJson(
+        'DELETE',
+        `/sessions/${enc(sessionId)}/entities/${enc(entityType)}/${enc(entityId)}${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
     },
     forkSession(sessionId, input, callOptions) {
       return requestJson('POST', `/sessions/${enc(sessionId)}/fork`, input, callOptions);
