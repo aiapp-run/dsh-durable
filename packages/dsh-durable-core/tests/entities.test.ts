@@ -540,6 +540,21 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   );
   assert.equal(badParseRes.status, 400);
 
+  // Corrupt stored payload triggers EntityValidationError on decodeEntityRow instead of raw Error
+  sql.sql.exec(
+    `INSERT INTO dsh_durable_entities (scope_key, entity_type, entity_id, version, rev, payload_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `session:${idxSid}`,
+    'plugin:app/indexed-todo',
+    'corrupt-row',
+    1,
+    1,
+    'null',
+    50,
+    50,
+  );
+  assert.throws(() => entityStore.get(IndexedTodo, 'corrupt-row', idxSid), EntityValidationError);
+
   assert.throws(() => entityStore.queryByIndex(IndexedTodo, 'unknown', 'x', { sessionId: idxSid }), EntityValidationError);
   await assert.rejects(
     () =>

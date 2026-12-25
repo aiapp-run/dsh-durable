@@ -577,16 +577,24 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     let value: T;
     let version = row.version;
     if (def !== undefined) {
-      if (row.version !== def.version) {
-        if (def.migrate === undefined) {
-          throw new EntityValidationError(
-            `Entity "${row.entity_type}:${row.entity_id}" stored at version ${row.version}, expected ${def.version}`,
-          );
+      try {
+        if (row.version !== def.version) {
+          if (def.migrate === undefined) {
+            throw new EntityValidationError(
+              `Entity "${row.entity_type}:${row.entity_id}" stored at version ${row.version}, expected ${def.version}`,
+            );
+          }
+          value = def.parse(def.migrate(row.version, parsedJson));
+          version = def.version;
+        } else {
+          value = def.parse(parsedJson);
         }
-        value = def.parse(def.migrate(row.version, parsedJson));
-        version = def.version;
-      } else {
-        value = def.parse(parsedJson);
+      } catch (err) {
+        if (err instanceof EntityValidationError) throw err;
+        throw new EntityValidationError(
+          `Invalid stored payload for entity "${row.entity_type}:${row.entity_id}": ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        );
       }
     } else {
       value = parsedJson as T;
