@@ -65,7 +65,6 @@ const TEST_TOKEN = 'workerd-test-token';
 
 export class TestDurableObject extends DurableObject {
   private readonly controller: ReturnType<typeof createDshDurableObjectController>;
-  private readonly capturedTokens = new Map<string, string>();
 
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
