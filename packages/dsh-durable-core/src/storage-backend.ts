@@ -87,6 +87,7 @@ function prefixUpperBound(prefix: string): string | undefined {
 export class DurableStorageBackend implements StorageBackend {
   private readonly units = new Map<string, KvUnit>();
   private readonly unitBytes = new Map<string, number>();
+  private readonly activeTrackedTables = new Set<string>();
   private dormantBytes = 0;
   private closing?: Promise<void>;
   readonly kv: KvFacet = { open: descriptor => this.open(descriptor) };
@@ -230,16 +231,19 @@ export class DurableStorageBackend implements StorageBackend {
       await mutate(() => {
         let changed = false;
         let freed = 0;
+        const trackActive = this.activeTrackedTables.has(`${name}\0${table}`);
         for (const key of new Set(keys)) {
           const rows = this.storage.sql.exec<{ n: number }>(
             'DELETE FROM dsh_storage_records WHERE unit=? AND tab=? AND key=? RETURNING LENGTH(value) AS n', name, table, key,
           ).toArray();
-          this.storage.sql.exec(
-            'DELETE FROM dsh_storage_active_keys WHERE unit=? AND tab=? AND key=?',
-            name,
-            table,
-            key,
-          );
+          if (trackActive) {
+            this.storage.sql.exec(
+              'DELETE FROM dsh_storage_active_keys WHERE unit=? AND tab=? AND key=?',
+              name,
+              table,
+              key,
+            );
+          }
           changed = rows.length > 0 || changed;
           for (const row of rows) freed += safeByteSum(row.n);
         }
@@ -496,7 +500,11 @@ export class DurableStorageBackend implements StorageBackend {
     const row = this.storage.sql
       .exec<{ initialized: number }>('SELECT initialized FROM dsh_storage_active_meta WHERE unit=? AND tab=?', unitName, table)
       .toArray()[0];
-    return row?.initialized === 1;
+    const initialized = row?.initialized === 1;
+    if (initialized) {
+      this.activeTrackedTables.add(`${unitName}\0${table}`);
+    }
+    return initialized;
   }
 
   async markActiveIndexInitialized(unitName: string, table: string, activeKeys: readonly string[]): Promise<void> {
@@ -527,6 +535,7 @@ export class DurableStorageBackend implements StorageBackend {
         table,
       );
     });
+    this.activeTrackedTables.add(`${unitName}\0${table}`);
     await this.storage.sync();
   }
 
@@ -540,6 +549,7 @@ export class DurableStorageBackend implements StorageBackend {
     if (typeof key !== 'string' || FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
       throw new StorageError('malformed-medium', `Invalid or forbidden record key in ${unitName}`);
     }
+    this.activeTrackedTables.add(`${unitName}\0${table}`);
     if (active) {
       this.storage.sql.exec(
         'INSERT OR IGNORE INTO dsh_storage_active_keys(unit,tab,key) VALUES(?,?,?)',
