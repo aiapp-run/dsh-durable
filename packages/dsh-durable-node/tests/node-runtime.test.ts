@@ -135,3 +135,74 @@ test('Node runtime cleans up SQLite handle when partial boot fails', async () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Node runtime re-arms volatile alarm for persisted pending tasks on cold restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-durable-node-rearm-'));
+  const filename = join(dir, 'runtime.sqlite');
+  try {
+    const rt1 = await createNodeDurableRuntime({ filename });
+    const sid = SessionId('rearm-sess');
+    const h = await rt1.sessionPersistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: Date.now(),
+      isSeeded: false,
+    });
+    await h.close();
+
+    await rt1.scheduler.scheduleInterval(sid, {
+      key: 'cold-rearm',
+      intervalMs: 40,
+      maxRuns: 1,
+      payload: { marker: 'rearmed' },
+    });
+    await rt1.shutdown();
+
+    let firedResolve!: (taskId: string) => void;
+    const firedPromise = new Promise<string>(resolve => {
+      firedResolve = resolve;
+    });
+    const rt2 = await createNodeDurableRuntime({
+      filename,
+      onScheduledTaskDue: task => {
+        if (task.scheduleKey === 'cold-rearm') {
+          firedResolve(task.id);
+        }
+      },
+    });
+    try {
+      const firedTaskId = await Promise.race([
+        firedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Persisted schedule did not auto-fire after cold restart')), 1500),
+        ),
+      ]);
+      assert.equal(typeof firedTaskId, 'string');
+      assert.equal(rt2.scheduler.listPending(sid).length, 0);
+    } finally {
+      await rt2.shutdown();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Node runtime respects custom options.now clock without premature alarm firing or spin', async () => {
+  const fixedNow = 10_000;
+  let dueCalls = 0;
+  const rt = await createNodeDurableRuntime({
+    now: () => fixedNow,
+    onScheduledTaskDue: () => {
+      dueCalls += 1;
+    },
+  });
+  try {
+    const sid = SessionId('custom-clock-sess');
+    await rt.scheduler.scheduleSleep(sid, 5_000);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(dueCalls, 0);
+    assert.equal(rt.scheduler.listPending(sid).length, 1);
+  } finally {
+    await rt.shutdown();
+  }
+});

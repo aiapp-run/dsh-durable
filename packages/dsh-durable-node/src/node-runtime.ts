@@ -98,23 +98,27 @@ export interface NodeDurableRuntime {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function createNodeAlarmHandle(onFire: () => void): DurableAlarmHandle {
+function createNodeAlarmHandle(onFire: () => void, now: () => number = () => Date.now()): DurableAlarmHandle {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let active = true;
 
   const arm = (targetMs: number): void => {
     if (!active) return;
-    const remaining = targetMs - Date.now();
+    const remaining = targetMs - now();
     if (remaining <= 0) {
-      timer = undefined;
-      onFire();
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!active) return;
+        onFire();
+      }, 0);
+      timer.unref?.();
       return;
     }
     const chunk = Math.min(remaining, MAX_TIMEOUT_MS);
     timer = setTimeout(() => {
       timer = undefined;
       if (!active) return;
-      if (Date.now() < targetMs) {
+      if (now() < targetMs) {
         arm(targetMs);
         return;
       }
@@ -153,6 +157,7 @@ export async function createNodeDurableRuntime(
   const sql = createNodeSqliteHandle(options.filename !== undefined ? { filename: options.filename } : {});
   const kv = createNodeSqliteKvHandle(sql);
 
+  const now = options.now ?? (() => Date.now());
   let shutDown = false;
   let clockRef: DurableScheduleClock | undefined;
   let schedulerRef: DurableTaskScheduler | undefined;
@@ -161,7 +166,7 @@ export async function createNodeDurableRuntime(
       clockRef?.fire();
       void schedulerRef?.processDueTasks().catch(() => undefined);
     }
-  });
+  }, now);
   const clock = new DurableScheduleClock(alarm, work => {
     void work.catch(() => undefined);
   });
@@ -328,6 +333,16 @@ export async function createNodeDurableRuntime(
         ...(options.now !== undefined ? { now: options.now } : {}),
       });
       await turnRunner.open();
+    }
+
+    let earliestWakeAt: number | undefined;
+    for (const task of scheduler.listPending()) {
+      if (task.wakeAt !== null && (earliestWakeAt === undefined || task.wakeAt < earliestWakeAt)) {
+        earliestWakeAt = task.wakeAt;
+      }
+    }
+    if (earliestWakeAt !== undefined) {
+      await alarm.setAlarm(earliestWakeAt);
     }
 
     const bootedApprovals = approvals;

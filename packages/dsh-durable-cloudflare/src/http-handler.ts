@@ -10,11 +10,11 @@ import {
   type ControlPlaneAuthResult,
   type ControlPlaneAuthScope,
   type ControlPlaneBodyResult,
+  type ControlPlaneDeps,
   type DurableEntityStore,
   type DurableObserver,
   type DurablePolicyRuntime,
   type DurableSubagentCoordinator,
-  type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnRunner,
   type SessionEventStream,
@@ -35,9 +35,7 @@ export interface DshDurableObjectFetchHandlerOptions {
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'> & {
       readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'>;
     };
-    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
-      purgeSession?: DurableTaskScheduler['purgeSession'];
-    };
+    readonly scheduler?: ControlPlaneDeps['scheduler'];
     readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
       purgeSession?: DurableSubagentCoordinator['purgeSession'];
     };
