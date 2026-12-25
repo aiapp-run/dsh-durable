@@ -318,16 +318,17 @@ export function createDurableControlPlaneClient(
       return requestJson('POST', '/policy/reconcile', input, callOptions);
     },
     connectSession(sessionId, wsOptions) {
+      const { afterSeq, wsToken, ...sessionOptions } = wsOptions;
       const wsUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/ws`);
       wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-      if (wsOptions.afterSeq !== undefined) {
-        wsUrl.searchParams.set('afterSeq', String(wsOptions.afterSeq));
+      if (afterSeq !== undefined) {
+        wsUrl.searchParams.set('afterSeq', String(afterSeq));
       }
-      if (wsOptions.wsToken !== undefined && wsOptions.wsToken.length > 0) {
-        wsUrl.searchParams.set('token', wsOptions.wsToken);
+      if (wsToken !== undefined && wsToken.length > 0) {
+        wsUrl.searchParams.set('token', wsToken);
       }
       return createDurableSessionClient({
-        ...wsOptions,
+        ...sessionOptions,
         url: wsUrl.toString(),
       });
     },
