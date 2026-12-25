@@ -14,6 +14,7 @@ import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
+import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 import type { DurableScheduleClock } from './schedule-clock.ts';
 import type { DurableTaskScheduler } from './scheduler.ts';
@@ -163,7 +164,8 @@ export interface DurableTurnRunnerOptions {
   readonly tools: DurableTurnToolExecutor;
   readonly requireApproval?: DurableTurnApprovalDecider;
   readonly clock?: DurableScheduleClock;
-  readonly scheduler?: Pick<DurableTaskScheduler, 'scheduleResumeTurn'>;
+  readonly scheduler?: Pick<DurableTaskScheduler, 'scheduleResumeTurn' | 'cancelTask'>;
+  readonly observer?: DurableObserver;
   readonly maxSteps?: number;
   readonly unitName?: string;
   readonly now?: () => number;
@@ -500,6 +502,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   let unit: KvUnit | undefined;
   let opening: Promise<void> | undefined;
   let closed = false;
+  let queueTail: Promise<unknown> = Promise.resolve();
   const records = new Map<SessionId, StoredTurnRecord>();
   const queuedBySession = new Map<SessionId, DurableQueuedInput[]>();
   const activeSessions = new Set<SessionId>();
@@ -512,6 +515,12 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   >();
   const scheduledTimers = new Set<() => void>();
 
+  const exclusiveQueue = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = queueTail.then(operation);
+    queueTail = result.catch(() => {});
+    return result;
+  };
+
   const getSessionQueue = (sessionId: SessionId): DurableQueuedInput[] => {
     let list = queuedBySession.get(sessionId);
     if (!list) {
@@ -521,35 +530,36 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     return list;
   };
 
-  const popQueueItems = async (
+  const popQueueItems = (
     sessionId: SessionId,
     mode: DurableQueuedInputMode,
     maxCount: number,
-  ): Promise<DurableQueuedInput[]> => {
-    const kv = assertOpen();
-    const list = queuedBySession.get(sessionId);
-    if (!list || list.length === 0) return [];
-    const popped: DurableQueuedInput[] = [];
-    const remaining: DurableQueuedInput[] = [];
-    for (const item of list) {
-      if (item.mode === mode && popped.length < maxCount) {
-        popped.push(item);
-      } else {
-        remaining.push(item);
+  ): Promise<DurableQueuedInput[]> =>
+    exclusiveQueue(async () => {
+      const kv = assertOpen();
+      const list = queuedBySession.get(sessionId);
+      if (!list || list.length === 0) return [];
+      const popped: DurableQueuedInput[] = [];
+      const remaining: DurableQueuedInput[] = [];
+      for (const item of list) {
+        if (item.mode === mode && popped.length < maxCount) {
+          popped.push(item);
+        } else {
+          remaining.push(item);
+        }
       }
-    }
-    if (popped.length === 0) return [];
-    if (remaining.length === 0) {
-      queuedBySession.delete(sessionId);
-    } else {
-      queuedBySession.set(sessionId, remaining);
-    }
-    await kv.deleteRecords(
-      QUEUE_TABLE,
-      popped.map(item => item.id),
-    );
-    return popped;
-  };
+      if (popped.length === 0) return [];
+      if (remaining.length === 0) {
+        queuedBySession.delete(sessionId);
+      } else {
+        queuedBySession.set(sessionId, remaining);
+      }
+      await kv.deleteRecords(
+        QUEUE_TABLE,
+        popped.map(item => item.id),
+      );
+      return popped;
+    });
 
   const assertOpen = (): KvUnit => {
     if (closed || unit === undefined) {
@@ -603,6 +613,26 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
             blockedCallId: undefined,
             updatedAt: now(),
           });
+          emitDurableTrace(options.observer, {
+            kind: 'tool_blocked',
+            sessionId,
+            turn: current.turn,
+            step: current.step,
+            callId: call.callId,
+            toolName: call.name,
+            reason: 'approval',
+            approvalId: grant.id,
+            time: current.updatedAt,
+          });
+          emitDurableTrace(options.observer, {
+            kind: 'turn_end',
+            sessionId,
+            turnId: current.turnId,
+            turn: current.turn,
+            status: 'awaiting_approval',
+            durationMs: Math.max(0, current.updatedAt - current.createdAt),
+            time: current.updatedAt,
+          });
           return {
             kind: 'paused',
             outcome: {
@@ -616,18 +646,44 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
       const verdict = await options.policy.toolReplay.prepareExecution(call.callId, call.name);
       if (verdict.action === 'return_recorded') {
-        const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, verdict.result);
+        const replayedAt = now();
+        const ev = buildToolResultEvent(seqRef.value++, replayedAt, current.turn, current.step, call.callId, verdict.result);
         await appendAndFlush(handle, [ev]);
+        emitDurableTrace(options.observer, {
+          kind: 'tool_execute',
+          sessionId,
+          turn: current.turn,
+          step: current.step,
+          callId: call.callId,
+          toolName: call.name,
+          durationMs: 0,
+          isError: verdict.result.isError,
+          source: 'replayed',
+          time: replayedAt,
+        });
         continue;
       }
       if (verdict.action === 'return_reconciled') {
+        const reconciledAt = now();
         const result: ToolExecutionResult = {
           value: verdict.receipt,
           content: [{ type: 'text', text: JSON.stringify(verdict.receipt) }],
           isError: false,
         };
-        const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, result);
+        const ev = buildToolResultEvent(seqRef.value++, reconciledAt, current.turn, current.step, call.callId, result);
         await appendAndFlush(handle, [ev]);
+        emitDurableTrace(options.observer, {
+          kind: 'tool_execute',
+          sessionId,
+          turn: current.turn,
+          step: current.step,
+          callId: call.callId,
+          toolName: call.name,
+          durationMs: 0,
+          isError: false,
+          source: 'reconciled',
+          time: reconciledAt,
+        });
         continue;
       }
       if (verdict.action === 'block') {
@@ -636,6 +692,25 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           status: 'blocked_reconciliation',
           blockedCallId: call.callId,
           updatedAt: now(),
+        });
+        emitDurableTrace(options.observer, {
+          kind: 'tool_blocked',
+          sessionId,
+          turn: current.turn,
+          step: current.step,
+          callId: call.callId,
+          toolName: call.name,
+          reason: 'reconciliation',
+          time: current.updatedAt,
+        });
+        emitDurableTrace(options.observer, {
+          kind: 'turn_end',
+          sessionId,
+          turnId: current.turnId,
+          turn: current.turn,
+          status: 'blocked_reconciliation',
+          durationMs: Math.max(0, current.updatedAt - current.createdAt),
+          time: current.updatedAt,
         });
         return {
           kind: 'paused',
@@ -647,6 +722,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         };
       }
 
+      const toolStart = now();
       const execResult = await options.tools.execute({
         sessionId,
         turn: current.turn,
@@ -656,9 +732,23 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         arguments: call.arguments,
         ...(signal !== undefined ? { signal } : {}),
       });
+      const toolEnd = now();
       await options.policy.toolReplay.recordResult(call.callId, execResult);
-      const ev = buildToolResultEvent(seqRef.value++, now(), current.turn, current.step, call.callId, execResult);
+      const ev = buildToolResultEvent(seqRef.value++, toolEnd, current.turn, current.step, call.callId, execResult);
       await appendAndFlush(handle, [ev]);
+      emitDurableTrace(options.observer, {
+        kind: 'tool_execute',
+        sessionId,
+        turn: current.turn,
+        step: current.step,
+        callId: call.callId,
+        toolName: call.name,
+        durationMs: Math.max(0, toolEnd - toolStart),
+        isError: execResult.isError,
+        source: 'executed',
+        time: toolEnd,
+      });
+      signal?.throwIfAborted();
     }
     return { kind: 'done', record: current };
   };
@@ -716,6 +806,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
 
       const history = (await handle.read(0)).events;
+      const modelStart = now();
       const modelResult = await options.model.generateStep({
         sessionId,
         turn: current.turn,
@@ -732,8 +823,19 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           });
         },
       });
+      const modelEnd = now();
+      signal?.throwIfAborted();
 
       const toolCalls = modelResult.toolCalls ?? [];
+      emitDurableTrace(options.observer, {
+        kind: 'model_step',
+        sessionId,
+        turn: current.turn,
+        step,
+        durationMs: Math.max(0, modelEnd - modelStart),
+        toolCallCount: toolCalls.length,
+        time: modelEnd,
+      });
       const content: Array<
         | { readonly type: 'text'; readonly text: string }
         | { readonly type: 'tool-call'; readonly id: ToolCallIdType; readonly name: string; readonly arguments: string }
@@ -809,6 +911,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           turn: current.turn,
           status: 'completed',
         });
+        emitDurableTrace(options.observer, {
+          kind: 'turn_end',
+          sessionId,
+          turnId: current.turnId,
+          turn: current.turn,
+          status: 'completed',
+          durationMs: Math.max(0, endTime - current.createdAt),
+          time: endTime,
+        });
         return { status: 'completed', state: redactTurnState(current) };
       }
 
@@ -841,6 +952,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       turnId: current.turnId,
       turn: current.turn,
       status: 'completed',
+    });
+    emitDurableTrace(options.observer, {
+      kind: 'turn_end',
+      sessionId,
+      turnId: current.turnId,
+      turn: current.turn,
+      status: 'completed',
+      durationMs: Math.max(0, endTime - current.createdAt),
+      time: endTime,
     });
     return { status: 'completed', state: redactTurnState(current) };
   };
@@ -883,6 +1003,15 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       updatedAt: endTime,
     });
     await options.policy.requests.fail(record.requestId, 'turn_cancelled').catch(() => undefined);
+    emitDurableTrace(options.observer, {
+      kind: 'turn_end',
+      sessionId: record.sessionId,
+      turnId: record.turnId,
+      turn: record.turn,
+      status: 'cancelled',
+      durationMs: Math.max(0, endTime - record.createdAt),
+      time: endTime,
+    });
     return cancelledRecord;
   };
 
@@ -962,6 +1091,14 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           createdAt: startedAt,
           updatedAt: startedAt,
         });
+        emitDurableTrace(options.observer, {
+          kind: 'turn_start',
+          sessionId: input.sessionId,
+          turnId: currentRecord.turnId,
+          requestId: input.requestId,
+          turn: turnNumber,
+          time: startedAt,
+        });
 
         await appendAndFlush(handle, [
           { type: 'turn/start', seq: SessionSeq(seqRef.value++), time: startedAt, data: { turn: turnNumber } },
@@ -992,12 +1129,23 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           !(error instanceof SessionAlreadyOwnedError) &&
           !(error instanceof TurnAlreadyActiveError)
         ) {
+          const failedAt = now();
           await saveRecord({
             ...currentRecord,
             status: 'failed',
             errorCode,
-            updatedAt: now(),
+            updatedAt: failedAt,
           }).catch(() => undefined);
+          emitDurableTrace(options.observer, {
+            kind: 'turn_end',
+            sessionId: input.sessionId,
+            turnId: currentRecord.turnId,
+            turn: currentRecord.turn,
+            status: 'failed',
+            durationMs: Math.max(0, failedAt - currentRecord.createdAt),
+            errorCode,
+            time: failedAt,
+          });
         }
         await options.policy.requests.fail(input.requestId, errorCode).catch(() => undefined);
         throw error;
@@ -1151,12 +1299,23 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         }
         const errorCode =
           error instanceof Error && error.name.length > 0 ? error.name : 'turn_resume_failed';
+        const failedAt = now();
         currentRecord = await saveRecord({
           ...currentRecord,
           status: 'failed',
           errorCode,
-          updatedAt: now(),
+          updatedAt: failedAt,
         }).catch(() => currentRecord);
+        emitDurableTrace(options.observer, {
+          kind: 'turn_end',
+          sessionId,
+          turnId: currentRecord.turnId,
+          turn: currentRecord.turn,
+          status: 'failed',
+          durationMs: Math.max(0, failedAt - currentRecord.createdAt),
+          errorCode,
+          time: failedAt,
+        });
         await options.policy.requests.fail(currentRecord.requestId, errorCode).catch(() => undefined);
         throw error;
       } finally {
@@ -1261,35 +1420,37 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       }
     },
 
-    async enqueueInput(input: {
+    enqueueInput(input: {
       readonly sessionId: SessionId;
       readonly requestId: string;
       readonly prompt: string;
       readonly mode?: DurableQueuedInputMode;
     }): Promise<DurableQueuedInput> {
-      const kv = assertOpen();
-      if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
-        throw new TypeError('enqueueInput requires a non-empty requestId');
-      }
-      if (typeof input.prompt !== 'string' || input.prompt.length === 0) {
-        throw new TypeError('enqueueInput requires a non-empty prompt');
-      }
-      const mode: DurableQueuedInputMode = input.mode ?? 'follow_up';
-      const list = getSessionQueue(input.sessionId);
-      if (list.length >= MAX_QUEUE_PER_SESSION) {
-        throw new RangeError(`Session input queue is at capacity (${MAX_QUEUE_PER_SESSION})`);
-      }
-      const item: DurableQueuedInput = {
-        id: crypto.randomUUID(),
-        sessionId: input.sessionId,
-        requestId: input.requestId,
-        prompt: input.prompt,
-        mode,
-        createdAt: now(),
-      };
-      await kv.putRecord(QUEUE_TABLE, item.id, item);
-      list.push(item);
-      return item;
+      return exclusiveQueue(async () => {
+        const kv = assertOpen();
+        if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
+          throw new TypeError('enqueueInput requires a non-empty requestId');
+        }
+        if (typeof input.prompt !== 'string' || input.prompt.length === 0) {
+          throw new TypeError('enqueueInput requires a non-empty prompt');
+        }
+        const mode: DurableQueuedInputMode = input.mode ?? 'follow_up';
+        const list = getSessionQueue(input.sessionId);
+        if (list.length >= MAX_QUEUE_PER_SESSION) {
+          throw new RangeError(`Session input queue is at capacity (${MAX_QUEUE_PER_SESSION})`);
+        }
+        const item: DurableQueuedInput = {
+          id: crypto.randomUUID(),
+          sessionId: input.sessionId,
+          requestId: input.requestId,
+          prompt: input.prompt,
+          mode,
+          createdAt: now(),
+        };
+        await kv.putRecord(QUEUE_TABLE, item.id, item);
+        list.push(item);
+        return item;
+      });
     },
 
     listQueue(sessionId: SessionId): readonly DurableQueuedInput[] {
@@ -1298,11 +1459,23 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
 
     scheduleResume(sessionId: SessionId, delayMs = 0): () => void {
       if (options.scheduler !== undefined) {
+        const scheduler = options.scheduler;
         let cancelled = false;
-        void options.scheduler.scheduleResumeTurn(sessionId, delayMs).catch(() => undefined);
+        let taskId: string | undefined;
+        void scheduler
+          .scheduleResumeTurn(sessionId, delayMs)
+          .then(task => {
+            taskId = task.id;
+            if (cancelled) {
+              void scheduler.cancelTask(task.id).catch(() => undefined);
+            }
+          })
+          .catch(() => undefined);
         return () => {
           cancelled = true;
-          void cancelled;
+          if (taskId !== undefined) {
+            void scheduler.cancelTask(taskId).catch(() => undefined);
+          }
         };
       }
       if (options.clock === undefined) {

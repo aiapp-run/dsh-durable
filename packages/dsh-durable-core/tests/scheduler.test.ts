@@ -87,6 +87,14 @@ test('DurableTaskScheduler persists sleep, resume_turn, and waitForEvent across 
   assert.equal(due3.length, 1);
   assert.equal(sched2.getTask(timeoutWait.id)?.status, 'timed_out');
 
+  // Verify early processDueTasks() with 0 due tasks still re-arms host alarm for pending timed tasks.
+  const futureTask = await sched2.scheduleSleep(sid, 200);
+  const countBeforeEarly = alarmCalls.length;
+  const dueEarly = await sched2.processDueTasks();
+  assert.equal(dueEarly.length, 0);
+  assert.equal(alarmCalls[alarmCalls.length - 1], futureTask.wakeAt);
+  assert.ok(alarmCalls.length > countBeforeEarly);
+
   await sched2.close();
   await backend2.close();
   sql.close();

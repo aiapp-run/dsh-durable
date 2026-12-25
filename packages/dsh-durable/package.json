@@ -29,6 +29,18 @@
       "types": "./dist/scheduler.d.ts",
       "default": "./dist/scheduler.js"
     },
+    "./observer": {
+      "types": "./dist/observer.d.ts",
+      "default": "./dist/observer.js"
+    },
+    "./subagent": {
+      "types": "./dist/subagent.d.ts",
+      "default": "./dist/subagent.js"
+    },
+    "./compaction": {
+      "types": "./dist/compaction.d.ts",
+      "default": "./dist/compaction.js"
+    },
     "./session-stream": {
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"

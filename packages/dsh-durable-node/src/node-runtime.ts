@@ -7,14 +7,17 @@ import {
   DurableSessionPersistence,
   DurableStorageBackend,
   createDurableHarness,
+  createDurableSubagentCoordinator,
   createDurableTaskScheduler,
   createDurableToolApprovalLedger,
   createDurableTurnRunner,
   type DurableAlarmHandle,
   type DurableHarness,
   type DurableKvHandle,
+  type DurableObserver,
   type DurablePolicyConfig,
   type DurableScheduledTask,
+  type DurableSubagentCoordinator,
   type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnApprovalDecider,
@@ -38,6 +41,7 @@ export interface NodeDurableRuntimeOptions {
   readonly policyConfig?: Partial<DurablePolicyConfig>;
   readonly turns?: NodeDurableTurnsConfig;
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
+  readonly observer?: DurableObserver;
   readonly now?: () => number;
 }
 
@@ -52,8 +56,10 @@ export interface NodeDurableRuntime {
   readonly approvals: DurableToolApprovalLedger;
   readonly durableHarness: DurableHarness;
   readonly scheduler: DurableTaskScheduler;
+  readonly subagents: DurableSubagentCoordinator;
   readonly turnRunner?: DurableTurnRunner;
   readonly clock: DurableScheduleClock;
+  readonly observer?: DurableObserver;
   shutdown(): Promise<void>;
 }
 
@@ -133,6 +139,7 @@ export async function createNodeDurableRuntime(
   let unregisterBackend: (() => void) | undefined;
   let approvals: DurableToolApprovalLedger | undefined;
   let scheduler: DurableTaskScheduler | undefined;
+  let subagents: DurableSubagentCoordinator | undefined;
   let turnRunner: DurableTurnRunner | undefined;
 
   try {
@@ -172,10 +179,20 @@ export async function createNodeDurableRuntime(
         }
         await options.onScheduledTaskDue?.(task);
       },
+      ...(options.observer !== undefined ? { observer: options.observer } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
     schedulerRef = scheduler;
     await scheduler.open();
+
+    subagents = createDurableSubagentCoordinator({
+      backend,
+      durableHarness,
+      scheduler,
+      ...(options.observer !== undefined ? { observer: options.observer } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+    await subagents.open();
 
     if (options.turns !== undefined) {
       turnRunner = createDurableTurnRunner({
@@ -188,6 +205,7 @@ export async function createNodeDurableRuntime(
         tools: options.turns.tools,
         clock,
         scheduler,
+        ...(options.observer !== undefined ? { observer: options.observer } : {}),
         ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
         ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
         ...(options.turns.unitName !== undefined ? { unitName: options.turns.unitName } : {}),
@@ -198,6 +216,7 @@ export async function createNodeDurableRuntime(
 
     const bootedApprovals = approvals;
     const bootedScheduler = scheduler;
+    const bootedSubagents = subagents;
     const bootedTurnRunner = turnRunner;
     const bootedBackend = backend;
     const bootedUnregister = unregisterBackend;
@@ -215,6 +234,7 @@ export async function createNodeDurableRuntime(
       };
       await step(() => alarm.deleteAlarm());
       await step(() => bootedTurnRunner?.close());
+      await step(() => bootedSubagents.close());
       await step(() => bootedScheduler.close());
       await step(() => sessionPersistence.flush());
       await step(() => clock.flush());
@@ -237,14 +257,17 @@ export async function createNodeDurableRuntime(
       approvals,
       durableHarness,
       scheduler,
+      subagents,
       ...(turnRunner !== undefined ? { turnRunner } : {}),
       clock,
+      ...(options.observer !== undefined ? { observer: options.observer } : {}),
       shutdown,
     };
   } catch (error) {
     shutDown = true;
     await alarm.deleteAlarm().catch(() => undefined);
     await turnRunner?.close().catch(() => undefined);
+    await subagents?.close().catch(() => undefined);
     await scheduler?.close().catch(() => undefined);
     await approvals?.close().catch(() => undefined);
     await ctx.fiber.dispose().catch(() => undefined);

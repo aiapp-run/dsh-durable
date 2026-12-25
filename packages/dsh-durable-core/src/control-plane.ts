@@ -5,9 +5,11 @@ import {
   SessionPersistenceNotFoundError,
   type SessionPersistence,
 } from '@deepseek-ai/dsh-session-persistence';
+import type { CompactSessionResult } from './compaction.ts';
 import { UnknownToolCallError, type DurablePolicyRuntime } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
 import type { DurableTaskScheduler } from './scheduler.ts';
+import type { DurableSubagentCoordinator } from './subagent.ts';
 import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
 import { NoResumableTurnError, TurnAlreadyActiveError, type DurableTurnRunner } from './turn-runner.ts';
 
@@ -41,6 +43,14 @@ export interface ControlPlaneDeps {
     'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
   >;
   readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
+  readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+  readonly compact?: (input: {
+    readonly sessionId: SessionId;
+    readonly summary: string;
+    readonly startSeq?: number;
+    readonly endSeq?: number;
+    readonly keepRecent?: number;
+  }) => Promise<CompactSessionResult>;
   readonly now?: () => number;
 }
 
@@ -87,7 +97,7 @@ export async function dispatchControlPlaneRequest(
   deps: ControlPlaneDeps,
   req: ControlPlaneRequest,
 ): Promise<ControlPlaneJsonResponse> {
-  const { sessionPersistence, durableHarness, approvals, policy, turns, scheduler } = deps;
+  const { sessionPersistence, durableHarness, approvals, policy, turns, scheduler, subagents, compact } = deps;
   const now = deps.now ?? (() => Date.now());
   const segments = req.pathname.split('/').filter(Boolean);
   const method = req.method.toUpperCase();
@@ -419,6 +429,191 @@ export async function dispatchControlPlaneRequest(
         return { status: 404, body: { error: 'session_not_found' } };
       }
       return { status: 200, body: { tasks: scheduler.listTasks(sessionId) } };
+    }
+
+    if (segments.length === 3 && segments[2] === 'introspect') {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const pendingApprovals =
+        approvals?.listPending().map(grant => ({
+          id: grant.id,
+          request: grant.request,
+          status: grant.status,
+          createdAt: grant.createdAt,
+          expiresAt: grant.expiresAt,
+        })) ?? [];
+      return {
+        status: 200,
+        body: {
+          session: snapshot,
+          turn: turns?.getTurnState(sessionId) ?? null,
+          queue: turns?.listQueue(sessionId) ?? [],
+          pendingApprovals,
+          pendingTasks: scheduler?.listPending(sessionId) ?? [],
+          subagents: subagents?.listByParent(sessionId) ?? [],
+        },
+      };
+    }
+
+    if (segments.length === 3 && segments[2] === 'compact') {
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (compact === undefined) return { status: 501, body: { error: 'compaction_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const body = await req.readJsonBody();
+      if (!body.ok) return { status: body.status, body: { error: body.error } };
+      const summaryRaw = Reflect.get(body.value, 'summary');
+      if (typeof summaryRaw !== 'string' || summaryRaw.trim().length === 0) {
+        return { status: 400, body: { error: 'invalid_summary' } };
+      }
+      const startSeqRaw = Reflect.get(body.value, 'startSeq');
+      const endSeqRaw = Reflect.get(body.value, 'endSeq');
+      const keepRecentRaw = Reflect.get(body.value, 'keepRecent');
+      if (
+        startSeqRaw !== undefined &&
+        (typeof startSeqRaw !== 'number' || !Number.isSafeInteger(startSeqRaw) || startSeqRaw < 0)
+      ) {
+        return { status: 400, body: { error: 'invalid_start_seq' } };
+      }
+      if (
+        endSeqRaw !== undefined &&
+        (typeof endSeqRaw !== 'number' || !Number.isSafeInteger(endSeqRaw) || endSeqRaw < 0)
+      ) {
+        return { status: 400, body: { error: 'invalid_end_seq' } };
+      }
+      if (
+        keepRecentRaw !== undefined &&
+        (typeof keepRecentRaw !== 'number' || !Number.isSafeInteger(keepRecentRaw) || keepRecentRaw < 0)
+      ) {
+        return { status: 400, body: { error: 'invalid_keep_recent' } };
+      }
+      try {
+        const compaction = await compact({
+          sessionId,
+          summary: summaryRaw,
+          ...(startSeqRaw !== undefined ? { startSeq: startSeqRaw } : {}),
+          ...(endSeqRaw !== undefined ? { endSeq: endSeqRaw } : {}),
+          ...(keepRecentRaw !== undefined ? { keepRecent: keepRecentRaw } : {}),
+        });
+        return { status: 200, body: { compaction } };
+      } catch (error) {
+        if (error instanceof SessionPersistenceNotFoundError) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (error instanceof SessionAlreadyOwnedError) {
+          return { status: 409, body: { error: 'session_already_owned' } };
+        }
+        if (error instanceof RangeError || error instanceof TypeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+
+    if (segments.length === 3 && segments[2] === 'subagents') {
+      if (subagents === undefined) return { status: 501, body: { error: 'subagents_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      if (method === 'GET') {
+        return { status: 200, body: { subagents: subagents.listByParent(sessionId) } };
+      }
+      if (method === 'POST') {
+        const body = await req.readJsonBody();
+        if (!body.ok) return { status: body.status, body: { error: body.error } };
+        const subagentKeyRaw = Reflect.get(body.value, 'subagentKey');
+        const promptRaw = Reflect.get(body.value, 'prompt');
+        const childSessionIdRaw = Reflect.get(body.value, 'childSessionId');
+        const atSeqRaw = Reflect.get(body.value, 'atSeq');
+        const waitTimeoutMsRaw = Reflect.get(body.value, 'waitTimeoutMs');
+        const registerWaitRaw = Reflect.get(body.value, 'registerWait');
+        if (typeof subagentKeyRaw !== 'string' || subagentKeyRaw.length === 0) {
+          return { status: 400, body: { error: 'invalid_subagent_key' } };
+        }
+        if (typeof promptRaw !== 'string' || promptRaw.length === 0) {
+          return { status: 400, body: { error: 'invalid_prompt' } };
+        }
+        if (childSessionIdRaw !== undefined && (typeof childSessionIdRaw !== 'string' || childSessionIdRaw.length === 0)) {
+          return { status: 400, body: { error: 'invalid_child_session_id' } };
+        }
+        if (atSeqRaw !== undefined && (typeof atSeqRaw !== 'number' || !Number.isSafeInteger(atSeqRaw) || atSeqRaw < 0)) {
+          return { status: 400, body: { error: 'invalid_at_seq' } };
+        }
+        if (
+          waitTimeoutMsRaw !== undefined &&
+          (typeof waitTimeoutMsRaw !== 'number' || !Number.isSafeInteger(waitTimeoutMsRaw) || waitTimeoutMsRaw < 0)
+        ) {
+          return { status: 400, body: { error: 'invalid_wait_timeout_ms' } };
+        }
+        if (registerWaitRaw !== undefined && typeof registerWaitRaw !== 'boolean') {
+          return { status: 400, body: { error: 'invalid_register_wait' } };
+        }
+        try {
+          const spawned = await subagents.spawn({
+            parentSessionId: sessionId,
+            subagentKey: subagentKeyRaw,
+            prompt: promptRaw,
+            ...(childSessionIdRaw !== undefined ? { childSessionId: childSessionIdRaw as SessionId } : {}),
+            ...(atSeqRaw !== undefined ? { atSeq: atSeqRaw } : {}),
+            ...(waitTimeoutMsRaw !== undefined ? { waitTimeoutMs: waitTimeoutMsRaw } : {}),
+            ...(registerWaitRaw !== undefined ? { registerWait: registerWaitRaw } : {}),
+          });
+          return {
+            status: spawned.reused ? 200 : 201,
+            body: {
+              subagent: spawned.record,
+              reused: spawned.reused,
+              ...(spawned.waitTaskId !== undefined ? { waitTaskId: spawned.waitTaskId } : {}),
+            },
+          };
+        } catch (error) {
+          if (error instanceof SessionPersistenceNotFoundError) {
+            return { status: 404, body: { error: 'session_not_found' } };
+          }
+          if (error instanceof SessionAlreadyExistsError) {
+            return { status: 409, body: { error: 'session_already_exists' } };
+          }
+          if (error instanceof TypeError || error instanceof RangeError) {
+            return { status: 400, body: { error: error.message } };
+          }
+          throw error;
+        }
+      }
+      return { status: 405, body: { error: 'method_not_allowed' } };
+    }
+  }
+
+  if (segments.length === 3 && segments[0] === 'subagents' && (segments[2] === 'complete' || segments[2] === 'fail')) {
+    if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
+    if (subagents === undefined) return { status: 501, body: { error: 'subagents_unavailable' } };
+    const subagentId = decodeRouteSegment(segments[1]!);
+    if (subagentId === undefined) return { status: 400, body: { error: 'invalid_subagent_id' } };
+    const body = await req.readJsonBody();
+    if (!body.ok) return { status: body.status, body: { error: body.error } };
+    try {
+      if (segments[2] === 'complete') {
+        const resultRaw = Reflect.get(body.value, 'result');
+        const updated = await subagents.complete(subagentId, resultRaw);
+        return { status: 200, body: { subagent: updated } };
+      }
+      const errorRaw = Reflect.get(body.value, 'error');
+      if (typeof errorRaw !== 'string' || errorRaw.length === 0) {
+        return { status: 400, body: { error: 'invalid_error' } };
+      }
+      const updated = await subagents.fail(subagentId, errorRaw);
+      return { status: 200, body: { subagent: updated } };
+    } catch (error) {
+      if (error instanceof RangeError) {
+        const status = subagents.get(subagentId) === undefined ? 404 : 409;
+        return { status, body: { error: error.message } };
+      }
+      throw error;
     }
   }
 

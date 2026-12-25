@@ -2,13 +2,16 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
+  compactSession,
   decodeRouteSegment,
   dispatchControlPlaneRequest,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
   type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
+  type DurableObserver,
   type DurablePolicyRuntime,
+  type DurableSubagentCoordinator,
   type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnRunner,
@@ -23,6 +26,8 @@ export interface NodeDurableHttpServerOptions {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
     readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
+    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+    readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
       'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
@@ -145,7 +150,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
     throw new RangeError(`sseHeartbeatMs must be a positive safe integer, got ${String(sseHeartbeatMs)}`);
   }
 
-  const { sessionPersistence, durableHarness, approvals, policy, scheduler, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, approvals, policy, scheduler, subagents, observer, turnRunner } = options.runtime;
   const activeSse = new Set<{ readonly controller: AbortController; readonly res: ServerResponse }>();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -289,6 +294,14 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
         ...(scheduler !== undefined ? { scheduler } : {}),
+        ...(subagents !== undefined ? { subagents } : {}),
+        compact: compactInput =>
+          compactSession({
+            sessionPersistence,
+            durableHarness,
+            ...(observer !== undefined ? { observer } : {}),
+            ...compactInput,
+          }),
         ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {

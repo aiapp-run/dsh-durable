@@ -1,6 +1,7 @@
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
 import type { DurableAlarmHandle } from './contracts.ts';
+import { emitDurableTrace, type DurableObserver } from './observer.ts';
 import { FORBIDDEN_PROTOTYPE_KEYS } from './payload-scan.ts';
 
 const TASKS_TABLE = 'tasks';
@@ -26,6 +27,7 @@ export interface DurableTaskSchedulerOptions {
   readonly backend: StorageBackend;
   readonly alarm?: DurableAlarmHandle;
   readonly onTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
+  readonly observer?: DurableObserver;
   readonly unitName?: string;
   readonly now?: () => number;
 }
@@ -155,6 +157,18 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
   };
 
   const notifyDue = async (fired: readonly DurableScheduledTask[]): Promise<void> => {
+    for (const task of fired) {
+      if (task.status === 'resolved' || task.status === 'timed_out') {
+        emitDurableTrace(options.observer, {
+          kind: 'scheduler_wake',
+          taskId: task.id,
+          taskKind: task.kind,
+          sessionId: task.sessionId,
+          status: task.status,
+          time: task.updatedAt,
+        });
+      }
+    }
     if (options.onTaskDue === undefined) return;
     for (const task of fired) {
       try {
@@ -342,21 +356,26 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         const kv = assertOpen();
         const currentNow = now();
         const fired: DurableScheduledTask[] = [];
+        let hasPendingAlarm = false;
         for (const task of tasks.values()) {
-          if (task.status === 'pending' && task.wakeAt !== null && task.wakeAt <= currentNow) {
-            const nextStatus: DurableScheduledTaskStatus =
-              task.kind === 'wait_for_event' ? 'timed_out' : 'resolved';
-            const updated: DurableScheduledTask = {
-              ...task,
-              status: nextStatus,
-              updatedAt: currentNow,
-            };
-            await kv.putRecord(TASKS_TABLE, updated.id, updated);
-            tasks.set(updated.id, updated);
-            fired.push(updated);
+          if (task.status === 'pending' && task.wakeAt !== null) {
+            if (task.wakeAt <= currentNow) {
+              const nextStatus: DurableScheduledTaskStatus =
+                task.kind === 'wait_for_event' ? 'timed_out' : 'resolved';
+              const updated: DurableScheduledTask = {
+                ...task,
+                status: nextStatus,
+                updatedAt: currentNow,
+              };
+              await kv.putRecord(TASKS_TABLE, updated.id, updated);
+              tasks.set(updated.id, updated);
+              fired.push(updated);
+            } else {
+              hasPendingAlarm = true;
+            }
           }
         }
-        if (fired.length > 0) {
+        if (fired.length > 0 || hasPendingAlarm) {
           await syncHostAlarm();
         }
         return fired;

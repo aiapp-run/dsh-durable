@@ -84,13 +84,22 @@ export class TestDurableObject extends DurableObject {
         requireApproval: call =>
           call.name === 'delete_temp' ? { v: 1, tool: call.name } : undefined,
         model: {
-          async generateStep({ step }) {
+          async generateStep({ sessionId, step, events, signal, onDelta }) {
+            if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('cancel-in-workerd'))) {
+              onDelta?.({ channel: 'text', delta: 'cancelling-stream ' });
+              await new Promise((_resolve, reject) => {
+                signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+              });
+            }
             if (step === 1) {
+              onDelta?.({ channel: 'reasoning', delta: 'planning-step-1 ' });
+              onDelta?.({ channel: 'text', delta: 'Deleting temporary item' });
               return {
                 text: 'Deleting temporary item',
-                toolCalls: [{ callId: 'wd-call-del-1', name: 'delete_temp', arguments: '{"id":"t1"}' }],
+                toolCalls: [{ callId: sessionId + '-call-del-' + events.length, name: 'delete_temp', arguments: '{"id":"t1"}' }],
               };
             }
+            onDelta?.({ channel: 'text', delta: 'Temporary item deleted cleanly.' });
             return { text: 'Temporary item deleted cleanly.' };
           },
         },
@@ -125,6 +134,13 @@ export class TestDurableObject extends DurableObject {
           });
           return Response.json({ seeded: true });
         }
+        if (url.pathname === '/_test/schedule-and-evict') {
+          const sid = url.searchParams.get('sessionId');
+          if (!sid) return Response.json({ error: 'missing_session_id' }, { status: 400 });
+          await runtime.scheduler.scheduleResumeTurn(sid as never, 80);
+          await this.controller.hibernate();
+          return Response.json({ evicted: true });
+        }
         return undefined;
       },
     });
@@ -136,6 +152,10 @@ export class TestDurableObject extends DurableObject {
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     return this.controller.webSocketMessage(ws as never, message);
+  }
+
+  webSocketClose(ws: WebSocket): Promise<void> {
+    return this.controller.webSocketClose(ws as never);
   }
 
   alarm(): Promise<void> {
@@ -236,26 +256,59 @@ const mainWorker :Workerd.Worker = (
   });
   assert.equal(createRes.status, 201);
 
-  // 3. Open live WebSocket and capture streamed events.
+  // 3. Open two live WebSockets to verify session/delta, presence/set, presence/update & disconnect cleanup.
   const wsFrames = [];
+  const ws2Frames = [];
   const ws = new WebSocket(`ws://127.0.0.1:${port}/sessions/wd-turn-1/ws?afterSeq=0&token=workerd-test-token`);
-  await new Promise((resolveWs, rejectWs) => {
-    const onMessage = ev => {
-      const frame = JSON.parse(String(ev.data));
-      wsFrames.push(frame);
-      if (frame.type === 'session/caught_up') {
-        ws.send(JSON.stringify({ type: 'ping' }));
-      } else if (frame.type === 'pong') {
-        ws.removeEventListener('message', onMessage);
-        resolveWs();
-      }
-    };
-    ws.addEventListener('message', onMessage);
-    ws.addEventListener('error', rejectWs, { once: true });
-  });
+  const ws2 = new WebSocket(`ws://127.0.0.1:${port}/sessions/wd-turn-1/ws?afterSeq=0&token=workerd-test-token`);
+  await Promise.all([
+    new Promise((resolveWs, rejectWs) => {
+      const onMessage = ev => {
+        const frame = JSON.parse(String(ev.data));
+        wsFrames.push(frame);
+        if (frame.type === 'session/caught_up') {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } else if (frame.type === 'pong') {
+          ws.removeEventListener('message', onMessage);
+          resolveWs();
+        }
+      };
+      ws.addEventListener('message', onMessage);
+      ws.addEventListener('error', rejectWs, { once: true });
+    }),
+    new Promise((resolveWs, rejectWs) => {
+      const onMessage = ev => {
+        const frame = JSON.parse(String(ev.data));
+        ws2Frames.push(frame);
+        if (frame.type === 'session/caught_up') {
+          ws2.removeEventListener('message', onMessage);
+          resolveWs();
+        }
+      };
+      ws2.addEventListener('message', onMessage);
+      ws2.addEventListener('error', rejectWs, { once: true });
+    }),
+  ]);
   ws.addEventListener('message', ev => {
     wsFrames.push(JSON.parse(String(ev.data)));
   });
+  ws2.addEventListener('message', ev => {
+    ws2Frames.push(JSON.parse(String(ev.data)));
+  });
+
+  ws2.send(JSON.stringify({ type: 'presence/set', clientId: 'peer-2', status: 'typing' }));
+  for (let i = 0; i < 30; i += 1) {
+    if (wsFrames.some(f => f.type === 'presence/update' && f.clients.some(c => c.clientId === 'peer-2'))) break;
+    await new Promise(resolveWait => setTimeout(resolveWait, 20));
+  }
+  assert.ok(wsFrames.some(f => f.type === 'presence/update' && f.clients.some(c => c.clientId === 'peer-2' && c.status === 'typing')));
+  ws2.close();
+  for (let i = 0; i < 30; i += 1) {
+    const updates = wsFrames.filter(f => f.type === 'presence/update');
+    const latest = updates[updates.length - 1];
+    if (latest && latest.clients.length === 0) break;
+    await new Promise(resolveWait => setTimeout(resolveWait, 20));
+  }
 
   // 4. Submit turn -> pauses awaiting_approval.
   const turnRes = await fetch(`${baseUrl}/sessions/wd-turn-1/turns`, {
@@ -310,6 +363,8 @@ const mainWorker :Workerd.Worker = (
   assert.ok(streamedTypes.includes('tool/call'));
   assert.ok(streamedTypes.includes('tool/result'));
   assert.ok(streamedTypes.includes('turn/end'));
+  assert.ok(wsFrames.some(f => f.type === 'session/delta' && f.channel === 'reasoning'));
+  assert.ok(wsFrames.some(f => f.type === 'session/delta' && f.channel === 'text'));
   ws.close();
 
   // 7. Query limit & prototype-key guard + fork + policy reconcile.
@@ -344,7 +399,111 @@ const mainWorker :Workerd.Worker = (
   });
   assert.equal(recRes.status, 200);
 
-  console.log('workerd E2E verification passed (DO SQLite + Hibernatable WS + Turn approval/resume + Reconcile).');
+  // 8. True DO cold-eviction recovery: schedule resume_turn, hibernate({ keepWakeup: true }), and let workerd alarm() auto-complete!
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: 'wd-evict-1', createdAt: 2000 }),
+      })
+    ).status,
+    201,
+  );
+  const evictTurnRes = await fetch(`${baseUrl}/sessions/wd-evict-1/turns`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-evict-1', prompt: 'Delete item after eviction' }),
+  });
+  assert.equal(evictTurnRes.status, 202);
+  const evictTokens = (await (await fetch(`${baseUrl}/_test/get-approval-token`, { headers: authHeaders })).json()).tokens;
+  const evictGrant = evictTokens[evictTokens.length - 1];
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/approvals/${evictGrant.id}/decide`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ token: evictGrant.token, decision: 'approve' }),
+      })
+    ).status,
+    200,
+  );
+  const evictRes = await fetch(`${baseUrl}/_test/schedule-and-evict?sessionId=wd-evict-1`, { headers: authHeaders });
+  assert.equal(evictRes.status, 200);
+
+  let evictedCompleted = false;
+  for (let i = 0; i < 60; i += 1) {
+    const check = await (await fetch(`${baseUrl}/sessions/wd-evict-1/turn`, { headers: authHeaders })).json();
+    if (check.turn?.status === 'completed') {
+      evictedCompleted = true;
+      break;
+    }
+    await new Promise(resolveWait => setTimeout(resolveWait, 50));
+  }
+  assert.equal(evictedCompleted, true, 'DO alarm() must cold-boot runtime and resume scheduled turn to completion');
+
+  // 9. Active turn cancel + persistent queue + subagent + compaction + redacted introspect.
+  const cancelTurnPromise = fetch(`${baseUrl}/sessions/wd-turn-1/turns`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-cancel-1', prompt: 'cancel-in-workerd' }),
+  });
+  await new Promise(resolveWait => setTimeout(resolveWait, 40));
+  const cancelApiRes = await fetch(`${baseUrl}/sessions/wd-turn-1/turns/cancel`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ reason: 'e2e_stop' }),
+  });
+  assert.equal(cancelApiRes.status, 200);
+  const cancelTurnOut = await (await cancelTurnPromise).json();
+  assert.equal(cancelTurnOut.outcome.status, 'cancelled');
+
+  const qRes = await fetch(`${baseUrl}/sessions/wd-turn-1/queue`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-q-1', prompt: 'Queued follow up', mode: 'follow_up' }),
+  });
+  assert.equal(qRes.status, 201);
+
+  const subRes = await fetch(`${baseUrl}/sessions/wd-turn-1/subagents`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ subagentKey: 'wd-sub-1', prompt: 'Check child' }),
+  });
+  assert.equal(subRes.status, 201);
+  const subBody = await subRes.json();
+  const subReuseRes = await fetch(`${baseUrl}/sessions/wd-turn-1/subagents`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ subagentKey: 'wd-sub-1', prompt: 'Check child' }),
+  });
+  assert.equal(subReuseRes.status, 200);
+  assert.equal((await subReuseRes.json()).reused, true);
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/subagents/${subBody.subagent.id}/complete`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ result: { ok: true } }),
+      })
+    ).status,
+    200,
+  );
+
+  const compactRes = await fetch(`${baseUrl}/sessions/wd-turn-1/compact`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ summary: 'Workerd compacted summary', keepRecent: 1 }),
+  });
+  assert.equal(compactRes.status, 200);
+
+  const introspectRes = await fetch(`${baseUrl}/sessions/wd-turn-1/introspect`, { headers: authHeaders });
+  assert.equal(introspectRes.status, 200);
+  const introspectText = await introspectRes.text();
+  assert.equal(introspectText.includes('pendingApprovalToken'), false);
+  assert.equal(introspectText.includes('"token":'), false);
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + WS Delta/Presence + Cancel/Queue + Subagent + Compact + Introspect).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

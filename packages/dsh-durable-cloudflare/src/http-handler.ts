@@ -1,13 +1,16 @@
 import type { WebSocket as CfWebSocket } from '@cloudflare/workers-types';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
+  compactSession,
   decodeRouteSegment,
   dispatchControlPlaneRequest,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
   type ControlPlaneAuthResult,
   type ControlPlaneBodyResult,
+  type DurableObserver,
   type DurablePolicyRuntime,
+  type DurableSubagentCoordinator,
   type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnRunner,
@@ -22,6 +25,8 @@ export interface DshDurableObjectFetchHandlerOptions {
     readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
     readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
+    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+    readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
       'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
@@ -158,7 +163,7 @@ export function createDshDurableObjectFetchHandler(
     options.createUpgradeResponse ??
     ((client: CfWebSocket) => new Response(null, Object.assign({ status: 101 }, { webSocket: client })));
 
-  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, turnRunner } = options.runtime;
+  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, subagents, observer, turnRunner } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
     if (options.authorize !== undefined) {
@@ -229,6 +234,14 @@ export function createDshDurableObjectFetchHandler(
         ...(approvals !== undefined ? { approvals } : {}),
         ...(policy !== undefined ? { policy } : {}),
         ...(scheduler !== undefined ? { scheduler } : {}),
+        ...(subagents !== undefined ? { subagents } : {}),
+        compact: compactInput =>
+          compactSession({
+            sessionPersistence,
+            durableHarness,
+            ...(observer !== undefined ? { observer } : {}),
+            ...compactInput,
+          }),
         ...(turnRunner !== undefined ? { turns: turnRunner } : {}),
       },
       {

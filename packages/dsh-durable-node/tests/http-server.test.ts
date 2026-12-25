@@ -189,6 +189,36 @@ test('createNodeDurableHttpServer enforces fail-closed authorize and executes tu
       body: JSON.stringify({ eventKey: 'k1', payload: { ok: true } }),
     });
     assert.equal(sigRes.status, 200);
+
+    // Subagent, compaction, and introspection endpoints over Node HTTP.
+    const subRes = await fetch(`${url}/sessions/node-turn-s1/subagents`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ subagentKey: 'node-sub-1', prompt: 'Check node child' }),
+    });
+    assert.equal(subRes.status, 201);
+    const subId = ((await subRes.json()) as { subagent: { id: string } }).subagent.id;
+    assert.equal(
+      (
+        await fetch(`${url}/subagents/${subId}/complete`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ result: { done: true } }),
+        })
+      ).status,
+      200,
+    );
+    const compactRes = await fetch(`${url}/sessions/node-turn-s1/compact`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ summary: 'Compacted Node session', keepRecent: 1 }),
+    });
+    assert.equal(compactRes.status, 200);
+    const introspectRes = await fetch(`${url}/sessions/node-turn-s1/introspect`, { headers: { 'x-token': 'ok' } });
+    assert.equal(introspectRes.status, 200);
+    const introspectBody = (await introspectRes.json()) as { queue: unknown[]; subagents: Array<{ status: string }> };
+    assert.equal(introspectBody.queue.length, 1);
+    assert.equal(introspectBody.subagents[0]?.status, 'completed');
   } finally {
     await httpServer.close();
     await runtime.shutdown();

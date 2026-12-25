@@ -8,12 +8,15 @@ import {
   DurableSessionPersistence,
   DurableStorageBackend,
   createDurableHarness,
+  createDurableSubagentCoordinator,
   createDurableTaskScheduler,
   createDurableToolApprovalLedger,
   createDurableTurnRunner,
   type DurableHarness,
+  type DurableObserver,
   type DurablePolicyConfig,
   type DurableScheduledTask,
+  type DurableSubagentCoordinator,
   type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnApprovalDecider,
@@ -81,6 +84,7 @@ export interface DshDurableObjectRuntimeOptions {
   readonly policyConfig?: Partial<DurablePolicyConfig>;
   readonly turns?: DshDurableObjectTurnsConfig;
   readonly onScheduledTaskDue?: (task: DurableScheduledTask) => Promise<void> | void;
+  readonly observer?: DurableObserver;
   readonly now?: () => number;
 }
 
@@ -94,9 +98,11 @@ export interface DshDurableObjectRuntime {
   readonly approvals: DurableToolApprovalLedger;
   readonly durableHarness: DurableHarness;
   readonly scheduler: DurableTaskScheduler;
+  readonly subagents: DurableSubagentCoordinator;
   readonly turnRunner?: DurableTurnRunner;
   readonly websocketBridge?: HibernatableSessionBridge;
   readonly clock: DurableScheduleClock;
+  readonly observer?: DurableObserver;
   hibernate(options?: { readonly keepWakeup?: boolean }): Promise<void>;
 }
 
@@ -125,6 +131,7 @@ export async function createDshDurableObjectRuntime(
     let unregisterBackend: (() => void) | undefined;
     let approvals: DurableToolApprovalLedger | undefined;
     let scheduler: DurableTaskScheduler | undefined;
+    let subagents: DurableSubagentCoordinator | undefined;
     let turnRunner: DurableTurnRunner | undefined;
     let websocketBridge: HibernatableSessionBridge | undefined;
 
@@ -166,9 +173,19 @@ export async function createDshDurableObjectRuntime(
           }
           await options.onScheduledTaskDue?.(task);
         },
+        ...(options.observer !== undefined ? { observer: options.observer } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
       });
       await scheduler.open();
+
+      subagents = createDurableSubagentCoordinator({
+        backend,
+        durableHarness,
+        scheduler,
+        ...(options.observer !== undefined ? { observer: options.observer } : {}),
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      });
+      await subagents.open();
 
       if (options.turns !== undefined) {
         turnRunner = createDurableTurnRunner({
@@ -181,6 +198,7 @@ export async function createDshDurableObjectRuntime(
           tools: options.turns.tools,
           clock: adapted.clock,
           scheduler,
+          ...(options.observer !== undefined ? { observer: options.observer } : {}),
           ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
           ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
           ...(options.turns.unitName !== undefined ? { unitName: options.turns.unitName } : {}),
@@ -206,6 +224,7 @@ export async function createDshDurableObjectRuntime(
 
       const bootedApprovals = approvals;
       const bootedScheduler = scheduler;
+      const bootedSubagents = subagents;
       const bootedTurnRunner = turnRunner;
       const bootedBackend = backend;
       const bootedUnregister = unregisterBackend;
@@ -229,6 +248,7 @@ export async function createDshDurableObjectRuntime(
         await step(() => bootedBridge?.dispose());
         await step(() => harness.flush());
         await step(() => bootedTurnRunner?.close());
+        await step(() => bootedSubagents.close());
         await step(() => bootedScheduler.close());
         await step(() => bootedApprovals.close());
         await step(() => ctx.fiber.dispose());
@@ -247,14 +267,17 @@ export async function createDshDurableObjectRuntime(
         approvals,
         durableHarness,
         scheduler,
+        subagents,
         ...(turnRunner !== undefined ? { turnRunner } : {}),
         ...(websocketBridge !== undefined ? { websocketBridge } : {}),
         clock: adapted.clock,
+        ...(options.observer !== undefined ? { observer: options.observer } : {}),
         hibernate,
       };
     } catch (error) {
       await Promise.resolve().then(() => websocketBridge?.dispose()).catch(() => undefined);
       await turnRunner?.close().catch(() => undefined);
+      await subagents?.close().catch(() => undefined);
       await scheduler?.close().catch(() => undefined);
       await approvals?.close().catch(() => undefined);
       await ctx.fiber.dispose().catch(() => undefined);

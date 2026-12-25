@@ -293,6 +293,54 @@ test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover,
     200,
   );
 
+  // Subagents, compaction, and token-redacted introspection over Cloudflare DO HTTP handler.
+  const spawnRes = await call('/sessions/http-sess-1/subagents', {
+    method: 'POST',
+    body: JSON.stringify({ subagentKey: 'cf-sub-1', prompt: 'Analyze DO' }),
+  });
+  assert.equal(spawnRes.status, 201);
+  const spawnBody = (await spawnRes.json()) as { subagent: { id: string; childSessionId: string }; reused: boolean };
+  assert.equal(spawnBody.reused, false);
+
+  const reuseRes = await call('/sessions/http-sess-1/subagents', {
+    method: 'POST',
+    body: JSON.stringify({ subagentKey: 'cf-sub-1', prompt: 'Analyze DO' }),
+  });
+  assert.equal(reuseRes.status, 200);
+  assert.equal(((await reuseRes.json()) as { reused: boolean }).reused, true);
+
+  const completeSubRes = await call(`/subagents/${spawnBody.subagent.id}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({ result: { ok: true } }),
+  });
+  assert.equal(completeSubRes.status, 200);
+
+  const compactSess = await runtime.sessionPersistence.open('http-sess-1' as never, 'write');
+  await compactSess.append([
+    {
+      type: 'user/message',
+      seq: 2 as never,
+      time: 1002,
+      surfaceOp: 'append',
+      data: { id: 'u-http-1' as never, role: 'user', content: [{ type: 'text', text: 'compact me' }], source: { kind: 'user' } },
+    },
+  ]);
+  await compactSess.flush();
+  await compactSess.close();
+
+  const compactRes = await call('/sessions/http-sess-1/compact', {
+    method: 'POST',
+    body: JSON.stringify({ summary: 'Compacted DO session', keepRecent: 0 }),
+  });
+  assert.equal(compactRes.status, 200);
+  assert.equal(((await compactRes.json()) as { compaction: { shadowedSeqs: number[] } }).compaction.shadowedSeqs.length > 0, true);
+
+  const introspectRes = await call('/sessions/http-sess-1/introspect');
+  assert.equal(introspectRes.status, 200);
+  const introspectBody = (await introspectRes.json()) as { subagents: Array<{ status: string }> };
+  assert.equal(introspectBody.subagents.length, 1);
+  assert.equal(introspectBody.subagents[0]?.status, 'completed');
+
   await runtime.hibernate();
   sql.close();
 });

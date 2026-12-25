@@ -5,6 +5,9 @@ import * as corePkg from '@aiapp-dsh/dsh-durable/core';
 import * as harnessPkg from '@aiapp-dsh/dsh-durable/harness';
 import * as turnRunnerPkg from '@aiapp-dsh/dsh-durable/turn-runner';
 import * as schedulerPkg from '@aiapp-dsh/dsh-durable/scheduler';
+import * as observerPkg from '@aiapp-dsh/dsh-durable/observer';
+import * as subagentPkg from '@aiapp-dsh/dsh-durable/subagent';
+import * as compactionPkg from '@aiapp-dsh/dsh-durable/compaction';
 import * as sessionStreamPkg from '@aiapp-dsh/dsh-durable/session-stream';
 import * as wsProtocolPkg from '@aiapp-dsh/dsh-durable/ws-protocol';
 import * as controlPlanePkg from '@aiapp-dsh/dsh-durable/control-plane';
@@ -16,6 +19,9 @@ import * as distCore from '../dist/core.js';
 import * as distHarness from '../dist/harness.js';
 import * as distTurnRunner from '../dist/turn-runner.js';
 import * as distScheduler from '../dist/scheduler.js';
+import * as distObserver from '../dist/observer.js';
+import * as distSubagent from '../dist/subagent.js';
+import * as distCompaction from '../dist/compaction.js';
 import * as distSessionStream from '../dist/session-stream.js';
 import * as distWsProtocol from '../dist/ws-protocol.js';
 import * as distControlPlane from '../dist/control-plane.js';
@@ -44,6 +50,20 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
 
   for (const mod of [schedulerPkg, distScheduler]) {
     assert.equal(typeof mod.createDurableTaskScheduler, 'function');
+  }
+
+  for (const mod of [observerPkg, distObserver]) {
+    assert.equal(typeof mod.emitDurableTrace, 'function');
+    assert.equal(typeof mod.createMultiDurableObserver, 'function');
+  }
+
+  for (const mod of [subagentPkg, distSubagent]) {
+    assert.equal(typeof mod.createDurableSubagentCoordinator, 'function');
+  }
+
+  for (const mod of [compactionPkg, distCompaction]) {
+    assert.equal(typeof mod.compactSession, 'function');
+    assert.equal(typeof mod.computeActiveSurfaceSeqs, 'function');
   }
 
   for (const mod of [sessionStreamPkg, distSessionStream]) {
