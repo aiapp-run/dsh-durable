@@ -187,6 +187,20 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     clearHeartbeatWatchdog();
   };
 
+  const dropStaleSocket = (ws: DurableWebSocketLike, code: number, reason: string): void => {
+    if (closed || currentSocket !== ws) return;
+    clearHeartbeatTimers();
+    detachSocketListeners?.();
+    detachSocketListeners = undefined;
+    currentSocket = undefined;
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Ignore close errors on stale socket.
+    }
+    scheduleReconnect();
+  };
+
   const scheduleReconnect = (): void => {
     if (closed || !reconnectEnabled || (maxReconnectAttempts !== undefined && reconnectAttempt >= maxReconnectAttempts)) {
       setState('closed');
@@ -236,21 +250,14 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       if (heartbeatIntervalMs !== undefined && heartbeatTimeoutMs !== undefined) {
         heartbeatInterval = setInterval(() => {
           if (closed || currentSocket !== ws || state !== 'connected') return;
-          if (!sendFrame({ type: 'ping' })) return;
+          if (!sendFrame({ type: 'ping' })) {
+            dropStaleSocket(ws, 4000, 'heartbeat_send_failed');
+            return;
+          }
           if (heartbeatWatchdog === undefined) {
             heartbeatWatchdog = setTimeout(() => {
               heartbeatWatchdog = undefined;
-              if (closed || currentSocket !== ws) return;
-              clearHeartbeatTimers();
-              detachSocketListeners?.();
-              detachSocketListeners = undefined;
-              currentSocket = undefined;
-              try {
-                ws.close(4000, 'heartbeat_timeout');
-              } catch {
-                // Ignore close errors on stale socket.
-              }
-              scheduleReconnect();
+              dropStaleSocket(ws, 4000, 'heartbeat_timeout');
             }, heartbeatTimeoutMs);
             tryUnrefTimer(heartbeatWatchdog);
           }

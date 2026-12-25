@@ -12,6 +12,8 @@
     "build": "pnpm -r --filter './packages/*' build",
     "typecheck": "tsc -p packages/dsh-durable-core/tsconfig.json --noEmit && tsc -p packages/dsh-durable-cloudflare/tsconfig.json --noEmit && tsc -p packages/dsh-durable-browser/tsconfig.json --noEmit && tsc -p packages/dsh-durable-node/tsconfig.json --noEmit && tsc -p packages/dsh-durable/tsconfig.json --noEmit && tsc --noEmit",
     "test": "pnpm -r --filter './packages/*' test && node --test scripts/check-boundaries.test.mjs",
+    "check:browser-bundle": "node scripts/check-browser-bundle.mjs",
+    "verify:workerd": "node scripts/verify-workerd-e2e.mjs",
     "check:all": "pnpm check:boundaries && pnpm build && pnpm typecheck && pnpm test"
   },
   "devDependencies": {

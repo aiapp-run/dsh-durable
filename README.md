@@ -41,6 +41,8 @@ export class AgentDurableObject extends DurableObject {
 ```bash
 pnpm install
 pnpm check:all
+pnpm check:browser-bundle
+pnpm verify:workerd
 ```
 
 See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) and [docs/ADAPTERS.md](./docs/ADAPTERS.md) for design details.

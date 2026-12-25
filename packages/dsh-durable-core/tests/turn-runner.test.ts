@@ -11,8 +11,10 @@ import { DurableStorageBackend } from '../src/storage-backend.ts';
 import { createDurableToolApprovalLedger } from '../src/tool-approval.ts';
 import {
   NoResumableTurnError,
+  TurnAlreadyActiveError,
   createDurableTurnRunner,
 } from '../src/turn-runner.ts';
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence';
 import { createTestSqliteHandle } from './sqlite-test-handle.ts';
 
 test('DurableTurnRunner executes multi-step turn, deduplicates retries, and persists valid session logs', async () => {
@@ -135,6 +137,85 @@ test('DurableTurnRunner executes multi-step turn, deduplicates retries, and pers
   await assert.rejects(() => runner.resumeTurn(sid), NoResumableTurnError);
 
   unsub();
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner rejects overlapping submitTurn, reports APPROVAL_EXPIRED on expired TTL, and preserves state on SessionAlreadyOwnedError', async () => {
+  let fakeNow = 10_000;
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend, { now: () => fakeNow });
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals, now: () => fakeNow });
+
+  const sid = SessionId('turn-audit-regressions');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: fakeNow, isSeeded: false });
+  await h.close();
+
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    now: () => fakeNow,
+    requireApproval(call) {
+      return { v: 1, tool: call.name, ttlMs: 100 };
+    },
+    model: {
+      async generateStep({ step, events }) {
+        if (step === 1) {
+          return {
+            text: 'Requesting approval with TTL',
+            toolCalls: [{ callId: 'call-ttl-1', name: 'write_cfg', arguments: '{}' }],
+          };
+        }
+        const lastToolResult = [...events].reverse().find(e => e.type === 'tool/result');
+        assert.equal(lastToolResult?.type, 'tool/result');
+        if (lastToolResult?.type === 'tool/result') {
+          assert.equal(lastToolResult.data.error?.code, 'APPROVAL_EXPIRED');
+        }
+        return { text: 'Handled expired approval cleanly.' };
+      },
+    },
+    tools: {
+      async execute() {
+        throw new Error('should not execute expired approval');
+      },
+    },
+  });
+  await runner.open();
+
+  const paused = await runner.submitTurn({ sessionId: sid, requestId: 'req-ttl-1', prompt: 'Update cfg' });
+  assert.equal(paused.status, 'awaiting_approval');
+
+  // Submitting another turn while paused throws TurnAlreadyActiveError without wasting req-new-1.
+  await assert.rejects(
+    () => runner.submitTurn({ sessionId: sid, requestId: 'req-new-1', prompt: 'Interrupt' }),
+    TurnAlreadyActiveError,
+  );
+  assert.equal(runner.getTurnState(sid)?.status, 'awaiting_approval');
+
+  // Holding a write handle during resumeTurn throws SessionAlreadyOwnedError without marking the turn failed.
+  const locked = await sp.open(sid, 'write');
+  await assert.rejects(() => runner.resumeTurn(sid), SessionAlreadyOwnedError);
+  assert.equal(runner.getTurnState(sid)?.status, 'awaiting_approval');
+  await locked.close();
+
+  // Advance clock past ttlMs=100 -> resumeTurn must record APPROVAL_EXPIRED (not APPROVAL_PENDING) and complete.
+  fakeNow += 500;
+  const completed = await runner.resumeTurn(sid);
+  assert.equal(completed.status, 'completed');
+
   await runner.close();
   await approvals.close();
   await policy.close();
@@ -346,6 +427,85 @@ test('DurableTurnRunner pauses for tool approval, redacts token, and resumes via
   const finalState = runner.getTurnState(sid);
   assert.equal(finalState?.status, 'completed');
   assert.equal(executedDestructive, 1);
+
+  await runner.close();
+  await approvals.close();
+  await policy.close();
+  await backend.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('DurableTurnRunner rejects overlapping submitTurn, reports APPROVAL_EXPIRED on expired TTL, and preserves state on SessionAlreadyOwnedError', async () => {
+  let fakeNow = 10_000;
+  const sql = createTestSqliteHandle();
+  const ctx = new Context();
+  await ctx.plugin(Storage);
+  const backend = new DurableStorageBackend(sql);
+  const sp = new DurableSessionPersistence(ctx, sql);
+  const policy = await openDurablePolicyRuntime(backend);
+  const approvals = createDurableToolApprovalLedger(backend, { now: () => fakeNow });
+  await approvals.open();
+  const harness = createDurableHarness({ sessionPersistence: sp, policy, approvals, now: () => fakeNow });
+
+  const sid = SessionId('turn-audit-regressions');
+  const h = await sp.create({ version: SESSION_FORMAT_VERSION, id: sid, createdAt: fakeNow, isSeeded: false });
+  await h.close();
+
+  const runner = createDurableTurnRunner({
+    backend,
+    sessionPersistence: sp,
+    durableHarness: harness,
+    policy,
+    approvals,
+    now: () => fakeNow,
+    requireApproval(call) {
+      return { v: 1, tool: call.name, ttlMs: 100 };
+    },
+    model: {
+      async generateStep({ step, events }) {
+        if (step === 1) {
+          return {
+            text: 'Requesting approval with TTL',
+            toolCalls: [{ callId: 'call-ttl-1', name: 'write_cfg', arguments: '{}' }],
+          };
+        }
+        const lastToolResult = [...events].reverse().find(e => e.type === 'tool/result');
+        assert.equal(lastToolResult?.type, 'tool/result');
+        if (lastToolResult?.type === 'tool/result') {
+          assert.equal(lastToolResult.data.error?.code, 'APPROVAL_EXPIRED');
+        }
+        return { text: 'Handled expired approval cleanly.' };
+      },
+    },
+    tools: {
+      async execute() {
+        throw new Error('should not execute expired approval');
+      },
+    },
+  });
+  await runner.open();
+
+  const paused = await runner.submitTurn({ sessionId: sid, requestId: 'req-ttl-1', prompt: 'Update cfg' });
+  assert.equal(paused.status, 'awaiting_approval');
+
+  // Submitting another turn while paused throws TurnAlreadyActiveError without wasting req-new-1.
+  await assert.rejects(
+    () => runner.submitTurn({ sessionId: sid, requestId: 'req-new-1', prompt: 'Interrupt' }),
+    TurnAlreadyActiveError,
+  );
+  assert.equal(runner.getTurnState(sid)?.status, 'awaiting_approval');
+
+  // Holding a write handle during resumeTurn throws SessionAlreadyOwnedError without marking the turn failed.
+  const locked = await sp.open(sid, 'write');
+  await assert.rejects(() => runner.resumeTurn(sid), SessionAlreadyOwnedError);
+  assert.equal(runner.getTurnState(sid)?.status, 'awaiting_approval');
+  await locked.close();
+
+  // Advance clock past ttlMs=100 -> resumeTurn must record APPROVAL_EXPIRED (not APPROVAL_PENDING) and complete.
+  fakeNow += 500;
+  const completed = await runner.resumeTurn(sid);
+  assert.equal(completed.status, 'completed');
 
   await runner.close();
   await approvals.close();

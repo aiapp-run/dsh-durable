@@ -218,3 +218,31 @@ test('createDurableSessionClient enforces heartbeat watchdog reconnect and maxRe
   assert.equal(client.state, 'closed');
   client.close();
 });
+
+test('createDurableSessionClient drops stale socket immediately when heartbeat send throws', async () => {
+  const sockets: FakeClientSocket[] = [];
+  const client = createDurableSessionClient({
+    url: 'wss://example.test/sessions/hb-send-fail/ws',
+    initialReconnectDelayMs: 5,
+    maxReconnectDelayMs: 5,
+    heartbeatIntervalMs: 15,
+    heartbeatTimeoutMs: 500,
+    maxReconnectAttempts: 1,
+    createSocket() {
+      const sock = new FakeClientSocket();
+      if (sockets.length === 0) {
+        sock.send = () => {
+          throw new Error('broken pipe');
+        };
+      }
+      sockets.push(sock);
+      return sock;
+    },
+  });
+
+  sockets[0]!.emit('open', {});
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(sockets[0]!.closed, true);
+  assert.equal(sockets.length, 2);
+  client.close();
+});

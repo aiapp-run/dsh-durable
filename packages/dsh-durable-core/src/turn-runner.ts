@@ -4,6 +4,7 @@ import {
   type SessionId,
 } from '@deepseek-ai/dsh-session';
 import {
+  SessionAlreadyOwnedError,
   SessionPersistenceNotFoundError,
   type SessionHandle,
   type SessionPersistence,
@@ -713,6 +714,14 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         throw new SessionPersistenceNotFoundError(input.sessionId);
       }
 
+      if (activeSessions.has(input.sessionId)) {
+        throw new TurnAlreadyActiveError(input.sessionId);
+      }
+      const priorRecord = records.get(input.sessionId);
+      if (priorRecord !== undefined && priorRecord.status !== 'completed' && priorRecord.status !== 'failed') {
+        throw new TurnAlreadyActiveError(input.sessionId);
+      }
+
       const begin = await options.policy.requests.begin(input.requestId, input.fingerprint ?? input.prompt);
       if (begin.kind !== 'admitted') {
         return { status: 'duplicate', duplicate: begin };
@@ -735,6 +744,9 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         );
         const existing = (await handle.read(0, undefined, signal !== undefined ? { signal } : undefined)).events;
         const analysis = analyzeOpenLog(existing);
+        if (analysis.openTurn !== null) {
+          throw new TurnAlreadyActiveError(input.sessionId);
+        }
         const turnNumber = analysis.highestTurn + 1;
         const seqRef = { value: existing.length };
         const startedAt = now();
@@ -771,7 +783,11 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
       } catch (error) {
         const errorCode =
           error instanceof Error && error.name.length > 0 ? error.name : 'turn_execution_failed';
-        if (currentRecord !== undefined) {
+        if (
+          currentRecord !== undefined &&
+          !(error instanceof SessionAlreadyOwnedError) &&
+          !(error instanceof TurnAlreadyActiveError)
+        ) {
           await saveRecord({
             ...currentRecord,
             status: 'failed',
@@ -818,7 +834,12 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           const approvalId = stored.pendingApproval.approvalId;
           const pendingCallId = stored.pendingApproval.callId;
           const grant = options.approvals.get(approvalId);
-          if (grant !== undefined && grant.status === 'pending' && (grant.expiresAt === null || grant.expiresAt > now())) {
+          const isExpired =
+            grant !== undefined &&
+            grant.status === 'pending' &&
+            grant.expiresAt !== null &&
+            grant.expiresAt <= now();
+          if (grant !== undefined && grant.status === 'pending' && !isExpired) {
             return {
               status: 'awaiting_approval',
               state: redactTurnState(stored),
@@ -837,7 +858,11 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
               updatedAt: now(),
             });
           } else {
-            const denialReason = grant ? `APPROVAL_${grant.status.toUpperCase()}` : 'APPROVAL_MISSING';
+            const denialReason = isExpired
+              ? 'APPROVAL_EXPIRED'
+              : grant
+                ? `APPROVAL_${grant.status.toUpperCase()}`
+                : 'APPROVAL_MISSING';
             const deniedResult: ToolExecutionResult = {
               isError: true,
               content: [{ type: 'text', text: `Tool call ${stored.pendingApproval.toolName} rejected (${denialReason}).` }],
@@ -893,6 +918,9 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           signal,
         );
       } catch (error) {
+        if (error instanceof SessionAlreadyOwnedError || error instanceof TurnAlreadyActiveError) {
+          throw error;
+        }
         const errorCode =
           error instanceof Error && error.name.length > 0 ? error.name : 'turn_resume_failed';
         currentRecord = await saveRecord({
