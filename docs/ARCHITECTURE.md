@@ -1,6 +1,6 @@
 # Architecture
 
-`dsh-durable` separates **durable execution semantics** (`@aiapp-dsh/dsh-durable-core`) from **host runtime bindings** (`@aiapp-dsh/dsh-durable-cloudflare`, `@aiapp-dsh/dsh-durable-browser`, `@aiapp-dsh/dsh-durable-node`), and exposes them through the unified barrel package `@aiapp-dsh/dsh-durable` (`.` / `./core` / `./harness` remain runtime-agnostic while `./cloudflare`, `./browser`, `./node` re-export each runtime adapter).
+`dsh-durable` separates **durable execution semantics** (`@aiapp-dsh/dsh-durable-core`) from **host runtime bindings** (`@aiapp-dsh/dsh-durable-cloudflare`, `@aiapp-dsh/dsh-durable-browser`, `@aiapp-dsh/dsh-durable-node`), and exposes them through the unified barrel package `@aiapp-dsh/dsh-durable` (`.` / `./core` / `./harness` / `./session-stream` / `./ws-protocol` / `./control-plane` remain runtime-agnostic while `./cloudflare`, `./browser`, `./node` re-export each runtime adapter).
 
 ## 1. Host-Agnostic Core Contracts (`contracts.ts`)
 
@@ -39,3 +39,4 @@ Implements `@deepseek-ai/dsh-session-persistence` (`ctx.sessionPersistence`) on 
 - **`createDurableHarness`** (`@aiapp-dsh/dsh-durable-core/harness`): high-level facade offering fault-isolated multiplayer `subscribe` / `subscribeSession`, cursor-based `events` (`SessionEventStream` zero-gap catch-up + live fan-out), idempotent `submit`, checkpoint `forkSession` (automatically closing open turns/dangling tool calls), and `recoverSession` (`applyRepair`).
 - **`createHibernatableSessionBridge`** (`@aiapp-dsh/dsh-durable-cloudflare/websocket-bridge`): bridges Cloudflare DO Hibernatable WebSockets (`acceptWebSocket`, `getWebSockets`, `serializeAttachment`) with `SessionPersistence` catch-up, live deduplicated broadcasting, and `session/resume`.
 - **`createDshDurableObjectRuntime`** (`@aiapp-dsh/dsh-durable-cloudflare`): composes `Storage`, `DurableStorageBackend`, `DurableSessionPersistence`, `DurableCredentials`, `DurablePolicyService`, `DurableToolApprovalLedger`, `DurableHarness`, and `DurableScheduleClock` inside `blockConcurrencyWhile` with a single `hibernate()` teardown barrier.
+- **`dispatchControlPlaneRequest`** (`@aiapp-dsh/dsh-durable-core/control-plane`): runtime-agnostic control-plane dispatcher shared by `createDshDurableObjectFetchHandler` / `createDshDurableObjectController` (`@aiapp-dsh/dsh-durable-cloudflare`) and `createNodeDurableHttpServer` (`@aiapp-dsh/dsh-durable-node`), exposing `/health`, `/sessions`, `/sessions/:id/fork`, `/sessions/:id/recover`, token-redacted `/approvals/*`, and `/policy/reconcile`.

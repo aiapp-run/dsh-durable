@@ -83,8 +83,16 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
   assert.equal((await call('POST', '/sessions', { id: 'cp-1' })).status, 409);
 
   const handle = await sessionPersistence.open(SessionId('cp-1'), 'write');
-  await handle.append([{ type: 'turn/start', seq: SessionSeq(0), time: 5001, data: { turn: 1 } }]);
+  await handle.append([
+    { type: 'turn/start', seq: SessionSeq(0), time: 5001, data: { turn: 1 } },
+    { type: 'step/start', seq: SessionSeq(1), time: 5002, data: { turn: 1, step: 1 } },
+  ]);
   await handle.close();
+
+  const limitedRes = await call('GET', '/sessions/cp-1', undefined, { afterSeq: '0', limit: '1' });
+  assert.equal(limitedRes.status, 200);
+  assert.equal((limitedRes.body as { events: unknown[] }).events.length, 1);
+  assert.equal((await call('GET', '/sessions/cp-1', undefined, { afterSeq: '0', limit: '-1' })).status, 400);
 
   const forkRes = await call('POST', '/sessions/cp-1/fork', { newSessionId: 'cp-child-1' });
   assert.equal(forkRes.status, 201);
@@ -94,6 +102,11 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
     status: 200,
     body: { sessionId: 'cp-1', interruptedToolCalls: 0, repaired: true },
   });
+
+  assert.equal(
+    (await call('POST', '/policy/reconcile', { callId: 'unknown-call', kind: 'billing', operationId: 'op-x' })).status,
+    404,
+  );
 
   const grant = await approvals.issue({ v: 1, tool: 'deploy_worker' });
   const pendingRes = await call('GET', '/approvals/pending');

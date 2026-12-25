@@ -65,8 +65,19 @@ export class DurableCredentials extends CredentialProvider {
   }
 
   async listRecords() {
-    return [...await this.storage.list<CredentialRecord>({ prefix: 'credential-record:' })]
-      .map(([key, record]) => ({ key: parseCredentialKey(key.slice('credential-record:'.length)), kind: record.kind }));
+    const entries = await this.storage.list<unknown>({ prefix: 'credential-record:' });
+    const records: Array<{ key: CredentialKey; kind: 'api-key' | 'grant' }> = [];
+    for (const [key, record] of entries) {
+      if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+        throw new TypeError('Stored credential record is malformed');
+      }
+      const kind = Reflect.get(record, 'kind');
+      if (kind !== 'api-key' && kind !== 'grant') {
+        throw new TypeError('Stored credential record is malformed');
+      }
+      records.push({ key: parseCredentialKey(key.slice('credential-record:'.length)), kind });
+    }
+    return records;
   }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {

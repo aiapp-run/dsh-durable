@@ -367,6 +367,7 @@ export function createDurableToolApprovalLedger(
   }
 
   let unit: KvUnit | undefined;
+  let opening: Promise<void> | undefined;
   let closed = false;
   let tail: Promise<unknown> = Promise.resolve();
   const entries = new Map<string, DurableToolApprovalGrant>();
@@ -414,27 +415,34 @@ export function createDurableToolApprovalLedger(
   };
 
   return {
-    async open() {
-      if (unit !== undefined) return;
-      if (backend.kv === undefined) {
-        throw new Error('StorageBackend does not provide kv facet');
-      }
-      closed = false;
-      unit = await backend.kv.open({
-        name: unitName,
-        version: 1,
-        tables: [APPROVALS_TABLE],
-        hasGlobal: false,
-      });
-      const snapshot = await unit.loadAll();
-      const rawTable = snapshot.tables[APPROVALS_TABLE] ?? {};
-      for (const [id, raw] of Object.entries(rawTable)) {
-        const parsed = parseStoredGrant(raw);
-        if (parsed !== undefined) {
-          entries.set(id, parsed);
+    open() {
+      if (unit !== undefined) return Promise.resolve();
+      if (opening !== undefined) return opening;
+      opening = (async () => {
+        if (backend.kv === undefined) {
+          throw new Error('StorageBackend does not provide kv facet');
         }
-      }
-      await sweepExpired(unit);
+        closed = false;
+        const openedUnit = await backend.kv.open({
+          name: unitName,
+          version: 1,
+          tables: [APPROVALS_TABLE],
+          hasGlobal: false,
+        });
+        unit = openedUnit;
+        const snapshot = await openedUnit.loadAll();
+        const rawTable = snapshot.tables[APPROVALS_TABLE] ?? {};
+        for (const [id, raw] of Object.entries(rawTable)) {
+          const parsed = parseStoredGrant(raw);
+          if (parsed !== undefined) {
+            entries.set(id, parsed);
+          }
+        }
+        await sweepExpired(openedUnit);
+      })().finally(() => {
+        opening = undefined;
+      });
+      return opening;
     },
 
     issue(request: unknown) {
@@ -554,6 +562,7 @@ export function createDurableToolApprovalLedger(
 
     close() {
       return exclusive(async () => {
+        await opening?.catch(() => undefined);
         if (closed) return;
         closed = true;
         for (const [id] of waiters) {

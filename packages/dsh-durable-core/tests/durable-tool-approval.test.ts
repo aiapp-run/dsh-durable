@@ -109,3 +109,17 @@ test('DurableToolApprovalLedger skips corrupt persisted rows on open() and wait(
   await backend.close();
   sql.close();
 });
+
+test('DurableToolApprovalLedger deduplicates concurrent open() calls cleanly', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const ledger = createDurableToolApprovalLedger(backend);
+
+  await Promise.all([ledger.open(), ledger.open(), ledger.open()]);
+  const grant = await ledger.issue({ v: 1, tool: 'concurrent_open_test' });
+  assert.equal(grant.status, 'pending');
+
+  await ledger.close();
+  await backend.close();
+  sql.close();
+});

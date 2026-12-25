@@ -105,6 +105,21 @@ export function createHibernatableSessionBridge(
   }
 
   const inFlightBuffers = new Map<WebSocket, SessionEvent[]>();
+  const replayQueues = new Map<WebSocket, Promise<unknown>>();
+
+  const enqueueReplay = <T>(ws: WebSocket, run: () => Promise<T>): Promise<T> => {
+    const prev = replayQueues.get(ws) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    replayQueues.set(ws, next);
+    void next
+      .finally(() => {
+        if (replayQueues.get(ws) === next) {
+          replayQueues.delete(ws);
+        }
+      })
+      .catch(() => undefined);
+    return next;
+  };
 
   const readPersistedEvents = async (sessionId: SessionId, afterSeq: number): Promise<readonly SessionEvent[]> => {
     const handle = await options.sessionPersistence.open(sessionId, 'read');
@@ -240,17 +255,27 @@ export function createHibernatableSessionBridge(
     : undefined;
 
   return {
-    async attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq = 0): Promise<{ readonly nextSeq: number }> {
+    attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq = 0): Promise<{ readonly nextSeq: number }> {
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
       }
-      inFlightBuffers.set(ws, []);
-      try {
-        options.state.acceptWebSocket(ws, [sessionTag(sessionId)]);
-        return await replayToSocket(ws, sessionId, afterSeq);
-      } finally {
-        inFlightBuffers.delete(ws);
-      }
+      return enqueueReplay(ws, async () => {
+        inFlightBuffers.set(ws, []);
+        try {
+          options.state.acceptWebSocket(ws, [sessionTag(sessionId)]);
+          ws.serializeAttachment({ v: 1, sessionId, lastSentSeq: afterSeq - 1 } satisfies HibernatableSessionAttachment);
+          return await replayToSocket(ws, sessionId, afterSeq);
+        } catch (error) {
+          try {
+            ws.close(1011, 'attach_failed');
+          } catch {
+            // Ignore close errors if socket is already closed or mocked without close().
+          }
+          throw error;
+        } finally {
+          inFlightBuffers.delete(ws);
+        }
+      });
     },
 
     broadcastSessionEvents,
@@ -279,8 +304,9 @@ export function createHibernatableSessionBridge(
         });
         return;
       }
+      const afterSeq = parsed.frame.afterSeq;
       try {
-        await replayToSocket(ws, attachment.sessionId, parsed.frame.afterSeq);
+        await enqueueReplay(ws, () => replayToSocket(ws, attachment.sessionId, afterSeq));
       } catch (error) {
         trySendJson(ws, {
           type: 'error',

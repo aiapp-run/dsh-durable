@@ -5,6 +5,7 @@ import { Storage } from '@deepseek-ai/dsh-storage';
 import {
   DurablePolicyService,
   TOOL_REPLAY_BLOCKED_CODE,
+  UnknownToolCallError,
   applyDurableToolReplayHook,
   defaultReplayPolicyForSideEffect,
   openDurablePolicyRuntime,
@@ -269,6 +270,54 @@ test('RequestIdempotencyStore evicts completed entries before active in-flight o
   assert.equal(verdict.action, 'execute');
 
   await reopened.close();
+  await backend.close();
+  sql.close();
+});
+
+test('ToolReplayPolicyRegistry fails closed on corrupt completed billing rows and reconcileToolCall rejects unknown callId before invoking reconciler', async () => {
+  const sql = createTestSqliteHandle();
+  const backend = new DurableStorageBackend(sql);
+  const unit = await backend.kv.open({
+    name: 'dsh_durable_policy',
+    version: 1,
+    tables: ['requests', 'tool_calls'],
+    hasGlobal: false,
+  });
+  await unit.putRecord('tool_calls', 'corrupt-completed-bill', {
+    callId: 'corrupt-completed-bill',
+    toolName: 'charge_credits',
+    sideEffect: 'billing',
+    replay: 'never',
+    status: 'completed',
+    updatedAt: 1000,
+    result: { invalidShape: true },
+  });
+  await unit.close();
+
+  const runtime = await openDurablePolicyRuntime(backend);
+  runtime.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+  assert.deepEqual(await runtime.toolReplay.prepareExecution('corrupt-completed-bill', 'charge_credits'), {
+    action: 'block',
+    reason: 'requires_reconciliation',
+    sideEffect: 'billing',
+    replay: 'never',
+  });
+
+  let reconcilerCalled = false;
+  runtime.reconcilers.register({
+    kind: 'billing',
+    async reconcile() {
+      reconcilerCalled = true;
+      return { ok: true, status: 'completed' };
+    },
+  });
+  await assert.rejects(
+    () => runtime.reconcileToolCall('never-seen-call', 'billing', 'op-1'),
+    UnknownToolCallError,
+  );
+  assert.equal(reconcilerCalled, false);
+
+  await runtime.close();
   await backend.close();
   sql.close();
 });

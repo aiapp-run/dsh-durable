@@ -116,10 +116,11 @@ test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover,
   const listBody = (await listRes.json()) as { sessions: unknown[] };
   assert.equal(listBody.sessions.length, 1);
 
-  const getRes = await call('/sessions/http-sess-1?afterSeq=0');
+  const getRes = await call('/sessions/http-sess-1?afterSeq=0&limit=1&__proto__=polluted&constructor=bad');
   assert.equal(getRes.status, 200);
   const getBody = (await getRes.json()) as { events: unknown[] };
   assert.equal(getBody.events.length, 1);
+  assert.equal(({} as Record<string, unknown>)['polluted'], undefined);
 
   assert.equal((await call('/sessions/http-sess-1/ws')).status, 426);
   assert.equal((await call('/sessions/missing/ws', { headers: { upgrade: 'websocket' } })).status, 404);

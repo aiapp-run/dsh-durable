@@ -84,7 +84,10 @@ test('createNodeDurableHttpServer serves REST endpoints and live SSE session cat
       repaired: true,
     });
 
-    // Ensure sessionPersistence.list reflects both parent and child.
+    // Ensure sessionPersistence.list reflects both parent and child, and query guards handle limit & prototype keys.
+    const getLimited = await fetch(`${url}/sessions/node-http-1?afterSeq=0&limit=1&__proto__=polluted`);
+    assert.equal(getLimited.status, 200);
+    assert.equal(((await getLimited.json()) as { events: unknown[] }).events.length, 1);
     const listRes = await fetch(`${url}/sessions`);
     const listBody = (await listRes.json()) as { sessions: Array<{ id: string; formatStatus: string }> };
     assert.equal(listBody.sessions.length, 2);

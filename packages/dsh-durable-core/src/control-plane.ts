@@ -5,7 +5,7 @@ import {
   SessionPersistenceNotFoundError,
   type SessionPersistence,
 } from '@deepseek-ai/dsh-session-persistence';
-import type { DurablePolicyRuntime } from './durable-policy-plugin.ts';
+import { UnknownToolCallError, type DurablePolicyRuntime } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
 import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
 
@@ -151,13 +151,18 @@ export async function dispatchControlPlaneRequest(
       if (afterSeq === undefined) {
         return { status: 400, body: { error: 'invalid_after_seq' } };
       }
+      const rawLimit = req.query['limit'];
+      const limit = rawLimit !== undefined ? parseNonNegativeSafeIntParam(rawLimit, 0) : undefined;
+      if (rawLimit !== undefined && limit === undefined) {
+        return { status: 400, body: { error: 'invalid_limit' } };
+      }
       const snapshot = await sessionPersistence.stat(sessionId);
       if (snapshot === undefined) {
         return { status: 404, body: { error: 'session_not_found' } };
       }
       const handle = await sessionPersistence.open(sessionId, 'read');
       try {
-        const slice = await handle.read(afterSeq);
+        const slice = await handle.read(afterSeq, limit);
         return { status: 200, body: { snapshot, events: slice.events } };
       } finally {
         await handle.close();
@@ -206,7 +211,7 @@ export async function dispatchControlPlaneRequest(
         if (error instanceof SessionAlreadyExistsError) {
           return { status: 409, body: { error: 'session_already_exists' } };
         }
-        if (error instanceof RangeError) {
+        if (error instanceof TypeError || error instanceof RangeError) {
           return { status: 400, body: { error: error.message } };
         }
         throw error;
@@ -315,7 +320,7 @@ export async function dispatchControlPlaneRequest(
       const result = await policy.reconcileToolCall(callIdRaw, kindRaw, operationIdRaw, contextRaw);
       return { status: 200, body: { result } };
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith('Cannot reconcile unknown tool callId:')) {
+      if (error instanceof UnknownToolCallError) {
         return { status: 404, body: { error: 'unknown_tool_call' } };
       }
       throw error;

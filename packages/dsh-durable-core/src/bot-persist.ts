@@ -255,6 +255,12 @@ export function createBotPersistStore(storage: unknown, options?: unknown): BotP
     }
   };
   const prefixFor = (subjectId: string): string => `${RECORD_KEY_PREFIX}${subjectId}:`;
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = tail.then(operation);
+    tail = result.catch(() => {});
+    return result;
+  };
   const createBot = async (input: unknown): Promise<BotPersistWriteResult> => {
     if (!isPlainPersistRecord(input)) {
       throw refuse('input-non-record', 'create', 'a plain record without forbidden prototype keys');
@@ -268,16 +274,18 @@ export function createBotPersistStore(storage: unknown, options?: unknown): BotP
     const checkpointRaw = Reflect.get(input, 'checkpoint');
     const checkpoint = checkpointRaw === undefined ? null : parseCheckpoint(checkpointRaw);
     const key = botRecordKey(subjectId, botId);
-    if ((await store.get(key)) !== undefined) {
-      return { ok: false, code: 'bot-already-exists' };
-    }
-    const owned = await store.list({ prefix: prefixFor(subjectId) });
-    if (owned.size >= maxBots) {
-      return { ok: false, code: 'bot-cap-reached' };
-    }
-    const record: BotPersistRecord = { botId, checkpoint, revision: 1, state: 'idle', subjectId };
-    await store.put(key, record);
-    return { ok: true, record };
+    return exclusive(async () => {
+      if ((await store.get(key)) !== undefined) {
+        return { ok: false, code: 'bot-already-exists' };
+      }
+      const owned = await store.list({ prefix: prefixFor(subjectId) });
+      if (owned.size >= maxBots) {
+        return { ok: false, code: 'bot-cap-reached' };
+      }
+      const record: BotPersistRecord = { botId, checkpoint, revision: 1, state: 'idle', subjectId };
+      await store.put(key, record);
+      return { ok: true, record };
+    });
   };
   const getBot = async (input: unknown): Promise<BotPersistRecord | undefined> => {
     const lookup = parseLookupInput(input, 'get');
@@ -313,36 +321,40 @@ export function createBotPersistStore(storage: unknown, options?: unknown): BotP
     const checkpointRaw = Reflect.get(input, 'checkpoint');
     const nextCheckpoint = checkpointRaw === undefined ? undefined : parseCheckpoint(checkpointRaw);
     const key = botRecordKey(subjectId, botId);
-    const raw = await store.get(key);
-    if (raw === undefined) {
-      return { ok: false, code: 'bot-not-found' };
-    }
-    const current = parseStored(raw, botId);
-    if (current.revision !== expectedRevision) {
-      return { ok: false, code: 'revision-conflict', currentRevision: current.revision };
-    }
-    if (!BOT_PERSIST_TRANSITIONS[current.state].some(next => next === toState)) {
-      return { ok: false, code: 'illegal-transition', fromState: current.state, toState };
-    }
-    const record: BotPersistRecord = {
-      botId,
-      checkpoint: nextCheckpoint === undefined ? current.checkpoint : nextCheckpoint,
-      revision: current.revision + 1,
-      state: toState,
-      subjectId,
-    };
-    await store.put(key, record);
-    return { ok: true, record };
+    return exclusive(async () => {
+      const raw = await store.get(key);
+      if (raw === undefined) {
+        return { ok: false, code: 'bot-not-found' };
+      }
+      const current = parseStored(raw, botId);
+      if (current.revision !== expectedRevision) {
+        return { ok: false, code: 'revision-conflict', currentRevision: current.revision };
+      }
+      if (!BOT_PERSIST_TRANSITIONS[current.state].some(next => next === toState)) {
+        return { ok: false, code: 'illegal-transition', fromState: current.state, toState };
+      }
+      const record: BotPersistRecord = {
+        botId,
+        checkpoint: nextCheckpoint === undefined ? current.checkpoint : nextCheckpoint,
+        revision: current.revision + 1,
+        state: toState,
+        subjectId,
+      };
+      await store.put(key, record);
+      return { ok: true, record };
+    });
   };
   const deleteBot = async (input: unknown): Promise<boolean> => {
     const lookup = parseLookupInput(input, 'delete');
-    return store.delete(botRecordKey(lookup.subjectId, lookup.botId));
+    return exclusive(() => store.delete(botRecordKey(lookup.subjectId, lookup.botId)));
   };
   const deleteAllForSubject = async (subjectId: unknown): Promise<number> => {
     const parsedSubjectId = parseSubjectId(subjectId, 'subjectId');
-    const keys = [...(await store.list({ prefix: prefixFor(parsedSubjectId) })).keys()];
-    for (const key of keys) await store.delete(key);
-    return keys.length;
+    return exclusive(async () => {
+      const keys = [...(await store.list({ prefix: prefixFor(parsedSubjectId) })).keys()];
+      for (const key of keys) await store.delete(key);
+      return keys.length;
+    });
   };
   return { createBot, deleteAllForSubject, deleteBot, getBot, listBots, transitionBot };
 }

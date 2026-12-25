@@ -181,13 +181,24 @@ export function createDshDurableObjectFetchHandler(
         return jsonResponse(404, { error: 'session_not_found' });
       }
       const pair = createPair();
-      await websocketBridge.attachSocket(pair.server, sessionId, afterSeq);
+      try {
+        await websocketBridge.attachSocket(pair.server, sessionId, afterSeq);
+      } catch (error) {
+        try {
+          pair.server.close(1011, 'attach_failed');
+        } catch {
+          // Ignore close errors if socket is already closed.
+        }
+        throw error;
+      }
       return createUpgrade(pair.client);
     }
 
-    const query: Record<string, string | undefined> = {};
+    const query: Record<string, string | undefined> = Object.create(null);
     for (const [key, val] of url.searchParams.entries()) {
-      query[key] = val;
+      if (!FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+        query[key] = val;
+      }
     }
 
     const result = await dispatchControlPlaneRequest(

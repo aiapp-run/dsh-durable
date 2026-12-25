@@ -101,85 +101,108 @@ export async function createDshDurableObjectRuntime(
 
   return harness.blockConcurrencyWhile(async () => {
     const ctx = new Context();
-    await ctx.plugin(Storage);
+    let backend: DurableStorageBackend | undefined;
+    let unregisterBackend: (() => void) | undefined;
+    let approvals: DurableToolApprovalLedger | undefined;
+    let websocketBridge: HibernatableSessionBridge | undefined;
 
-    const backend = adapted.createStorageBackend();
-    const unregisterBackend = ctx.storage.backend.register(backendName, backend);
+    try {
+      await ctx.plugin(Storage);
 
-    const sessionPersistence = adapted.createSessionPersistence(ctx);
-    sessionPersistenceRef = sessionPersistence;
-    const credentials = adapted.createCredentials(ctx);
-    await ctx.plugin(DurablePolicyService, {
-      backendName,
-      defaultRetentionMs: options.policyConfig?.defaultRetentionMs ?? 24 * 60 * 60 * 1000,
-      maxRequestIds: options.policyConfig?.maxRequestIds ?? 4096,
-      unitName: options.policyConfig?.unitName ?? 'dsh_durable_policy',
-    });
+      backend = adapted.createStorageBackend();
+      unregisterBackend = ctx.storage.backend.register(backendName, backend);
 
-    const approvals = createDurableToolApprovalLedger(
-      backend,
-      options.now !== undefined ? { now: options.now } : {},
-    );
-    await approvals.open();
+      const sessionPersistence = adapted.createSessionPersistence(ctx);
+      sessionPersistenceRef = sessionPersistence;
+      const credentials = adapted.createCredentials(ctx);
+      await ctx.plugin(DurablePolicyService, {
+        backendName,
+        defaultRetentionMs: options.policyConfig?.defaultRetentionMs ?? 24 * 60 * 60 * 1000,
+        maxRequestIds: options.policyConfig?.maxRequestIds ?? 4096,
+        unitName: options.policyConfig?.unitName ?? 'dsh_durable_policy',
+      });
 
-    const durableHarness = createDurableHarness({
-      sessionPersistence,
-      policy: ctx.durablePolicy,
-      approvals,
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    });
+      approvals = createDurableToolApprovalLedger(
+        backend,
+        options.now !== undefined ? { now: options.now } : {},
+      );
+      await approvals.open();
 
-    const acceptWebSocket = options.state.acceptWebSocket;
-    const getWebSockets = options.state.getWebSockets;
-    const websocketBridge =
-      typeof acceptWebSocket === 'function' && typeof getWebSockets === 'function'
-        ? createHibernatableSessionBridge({
-            state: {
-              acceptWebSocket: (ws, tags) => acceptWebSocket.call(options.state, ws, tags),
-              getWebSockets: tag => getWebSockets.call(options.state, tag),
-            },
-            sessionPersistence,
-            durableHarness,
-            sessionStream: durableHarness.events,
-          })
-        : undefined;
+      const durableHarness = createDurableHarness({
+        sessionPersistence,
+        policy: ctx.durablePolicy,
+        approvals,
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      });
 
-    let hibernated = false;
-    const hibernate = async (hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> => {
-      if (hibernated) return;
-      hibernated = true;
-      let firstError: unknown;
-      const step = async (fn: () => Promise<void> | void): Promise<void> => {
-        try {
-          await fn();
-        } catch (error) {
-          if (firstError === undefined) firstError = error;
+      const acceptWebSocket = options.state.acceptWebSocket;
+      const getWebSockets = options.state.getWebSockets;
+      websocketBridge =
+        typeof acceptWebSocket === 'function' && typeof getWebSockets === 'function'
+          ? createHibernatableSessionBridge({
+              state: {
+                acceptWebSocket: (ws, tags) => acceptWebSocket.call(options.state, ws, tags),
+                getWebSockets: tag => getWebSockets.call(options.state, tag),
+              },
+              sessionPersistence,
+              durableHarness,
+              sessionStream: durableHarness.events,
+            })
+          : undefined;
+
+      const bootedApprovals = approvals;
+      const bootedBackend = backend;
+      const bootedUnregister = unregisterBackend;
+      const bootedBridge = websocketBridge;
+
+      let hibernated = false;
+      const hibernate = async (hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> => {
+        if (hibernated) return;
+        hibernated = true;
+        let firstError: unknown;
+        const step = async (fn: () => Promise<void> | void): Promise<void> => {
+          try {
+            await fn();
+          } catch (error) {
+            if (firstError === undefined) firstError = error;
+          }
+        };
+        if (hibernateOptions?.keepWakeup === true) {
+          await step(() => harness.confirmWakeup());
         }
+        await step(() => bootedBridge?.dispose());
+        await step(() => harness.flush());
+        await step(() => bootedApprovals.close());
+        await step(() => ctx.fiber.dispose());
+        await step(() => bootedUnregister());
+        await step(() => bootedBackend.close());
+        if (firstError !== undefined) throw firstError;
       };
-      if (hibernateOptions?.keepWakeup === true) {
-        await step(() => harness.confirmWakeup());
-      }
-      await step(() => websocketBridge?.dispose());
-      await step(() => harness.flush());
-      await step(() => approvals.close());
-      await step(() => ctx.fiber.dispose());
-      await step(() => unregisterBackend());
-      await step(() => backend.close());
-      if (firstError !== undefined) throw firstError;
-    };
 
-    return {
-      ctx,
-      harness,
-      backend,
-      sessionPersistence,
-      credentials,
-      policy: ctx.durablePolicy,
-      approvals,
-      durableHarness,
-      ...(websocketBridge !== undefined ? { websocketBridge } : {}),
-      clock: adapted.clock,
-      hibernate,
-    };
+      return {
+        ctx,
+        harness,
+        backend,
+        sessionPersistence,
+        credentials,
+        policy: ctx.durablePolicy,
+        approvals,
+        durableHarness,
+        ...(websocketBridge !== undefined ? { websocketBridge } : {}),
+        clock: adapted.clock,
+        hibernate,
+      };
+    } catch (error) {
+      await Promise.resolve().then(() => websocketBridge?.dispose()).catch(() => undefined);
+      await approvals?.close().catch(() => undefined);
+      await ctx.fiber.dispose().catch(() => undefined);
+      try {
+        unregisterBackend?.();
+      } catch {
+        // Ignore cleanup errors during partial boot rollback.
+      }
+      await backend?.close().catch(() => undefined);
+      throw error;
+    }
   });
 }

@@ -121,3 +121,17 @@ test('Node runtime shutdown cancels pending timers cleanly without firing after 
   assert.equal(fired, 0);
   await assert.rejects(() => rt.approvals.issue({ v: 1, tool: 'noop' }), /not open/);
 });
+
+test('Node runtime cleans up SQLite handle when partial boot fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-durable-node-failboot-'));
+  const filename = join(dir, 'runtime.sqlite');
+  try {
+    await assert.rejects(
+      () => createNodeDurableRuntime({ filename, policyConfig: { unitName: 'INVALID UNIT NAME!' } }),
+    );
+    const rt = await createNodeDurableRuntime({ filename });
+    await rt.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

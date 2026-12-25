@@ -350,3 +350,68 @@ test('createHibernatableSessionBridge short-circuits replay and skips caught_up 
   await ctx.fiber.dispose();
   sql.close();
 });
+
+test('createHibernatableSessionBridge serializes concurrent session/resume calls and closes socket on attach failure', async () => {
+  const sql = createTestSql();
+  const ctx = new Context();
+  const persistence = new DurableSessionPersistence(ctx, sql);
+  const sid = 'ws-serial-1' as SessionId;
+  const writeHandle = await persistence.create({
+    version: 4,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await writeHandle.append([
+    { type: 'turn/start', seq: 0 as never, time: 1001, data: { turn: 1 } } as SessionEvent,
+    { type: 'step/start', seq: 1 as never, time: 1002, data: { turn: 1, step: 1 } } as SessionEvent,
+  ]);
+  await writeHandle.close();
+
+  const hub = createFakeDoSocketHub();
+  const sock = hub.addSocket();
+  const bridge = createHibernatableSessionBridge({
+    state: hub.state,
+    sessionPersistence: persistence,
+  });
+
+  await bridge.attachSocket(sock.ws, sid, 0);
+  sock.sent.length = 0;
+
+  await Promise.all([
+    bridge.handleWebSocketMessage(sock.ws, JSON.stringify({ type: 'session/resume', afterSeq: 0 })),
+    bridge.handleWebSocketMessage(sock.ws, JSON.stringify({ type: 'session/resume', afterSeq: 1 })),
+  ]);
+
+  const caughtUp = sock.sent.filter(f => Reflect.get(f as object, 'type') === 'session/caught_up');
+  assert.equal(caughtUp.length, 2);
+
+  let closeCode: number | undefined;
+  const failingBridge = createHibernatableSessionBridge({
+    state: {
+      acceptWebSocket() {},
+      getWebSockets() {
+        return [];
+      },
+    },
+    sessionPersistence: persistence,
+  });
+  const badWs = {
+    send() {},
+    close(code?: number) {
+      closeCode = code;
+    },
+    serializeAttachment() {},
+    deserializeAttachment() {
+      return null;
+    },
+  } as unknown as WebSocket;
+
+  await assert.rejects(() => failingBridge.attachSocket(badWs, 'missing-session' as SessionId, 0));
+  assert.equal(closeCode, 1011);
+
+  failingBridge.dispose();
+  bridge.dispose();
+  await ctx.fiber.dispose();
+  sql.close();
+});

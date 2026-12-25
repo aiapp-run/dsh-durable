@@ -138,3 +138,70 @@ test('BotPersistStore enforces CAS revision, transitions, and erasure step', asy
   assert.equal(deleted, 1);
   assert.deepEqual(await store.listBots('user-1'), []);
 });
+
+test('DurableScheduleClock.flush clears transient alarm failure after throwing once', async () => {
+  let failNext = true;
+  const clock = new DurableScheduleClock(
+    {
+      async setAlarm() {
+        if (failNext) {
+          failNext = false;
+          throw new Error('transient alarm failure');
+        }
+      },
+      async deleteAlarm() {},
+    },
+    work => {
+      void work;
+    },
+  );
+
+  clock.createTimer(() => {}, 10);
+  await assert.rejects(() => clock.flush(), /transient alarm failure/);
+
+  clock.createTimer(() => {}, 20);
+  await clock.flush();
+});
+
+test('BotPersistStore serializes concurrent createBot and transitionBot operations and DurableCredentials rejects corrupt listRecords', async () => {
+  const baseKv = createMemoryKv();
+  const delayedKv: DurableCredentialsStorage = {
+    async get<T = unknown>(key: string) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return baseKv.get<T>(key);
+    },
+    async put<T>(key: string, value: T) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return baseKv.put(key, value);
+    },
+    async delete(key: string) {
+      return baseKv.delete(key);
+    },
+    async list<T = unknown>(options?: { prefix?: string }) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      return baseKv.list<T>(options);
+    },
+  };
+
+  const store = createBotPersistStore(delayedKv, { maxBotsPerSubject: 1 });
+  const [c1, c2] = await Promise.all([
+    store.createBot({ subjectId: 'user-race', botId: 'bot-a' }),
+    store.createBot({ subjectId: 'user-race', botId: 'bot-b' }),
+  ]);
+  const createdCount = [c1, c2].filter(r => r.ok).length;
+  const capCount = [c1, c2].filter(r => !r.ok && r.code === 'bot-cap-reached').length;
+  assert.equal(createdCount, 1);
+  assert.equal(capCount, 1);
+
+  const winnerBotId = c1.ok ? 'bot-a' : 'bot-b';
+  const [t1, t2] = await Promise.all([
+    store.transitionBot({ subjectId: 'user-race', botId: winnerBotId, expectedRevision: 1, toState: 'running' }),
+    store.transitionBot({ subjectId: 'user-race', botId: winnerBotId, expectedRevision: 1, toState: 'running' }),
+  ]);
+  assert.equal([t1, t2].filter(r => r.ok).length, 1);
+  assert.equal([t1, t2].filter(r => !r.ok && r.code === 'revision-conflict').length, 1);
+
+  await baseKv.put('credential-record:openai:default', { corrupted: true });
+  const creds = new DurableCredentials(new Context(), baseKv);
+  await assert.rejects(() => creds.listRecords(), TypeError);
+});

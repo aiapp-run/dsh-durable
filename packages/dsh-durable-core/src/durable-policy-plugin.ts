@@ -16,6 +16,16 @@ type JsonValue = ToolExecutionSuccess['value'];
 export const name = 'dsh-durable-policy';
 export const TOOL_REPLAY_BLOCKED_CODE = 'TOOL_REPLAY_BLOCKED';
 
+export class UnknownToolCallError extends Error {
+  readonly callId: string;
+
+  constructor(callId: string) {
+    super(`Cannot reconcile unknown tool callId: ${callId}`);
+    this.name = 'UnknownToolCallError';
+    this.callId = callId;
+  }
+}
+
 export interface DurablePolicyConfig {
   readonly backendName: string;
   readonly defaultRetentionMs: number;
@@ -378,6 +388,10 @@ export class ToolReplayPolicyRegistry {
     return this.policies.get(toolName) ?? { sideEffect: 'write', replay: 'verify' };
   }
 
+  hasCall(callId: string): boolean {
+    return this.calls.has(callId);
+  }
+
   async prepareExecution(callId: string, toolName: string): Promise<ToolReplayEvaluation> {
     if (!callId) {
       throw new TypeError('callId must be a non-empty string');
@@ -385,8 +399,18 @@ export class ToolReplayPolicyRegistry {
     const policy = this.getToolPolicy(toolName);
     const existing = this.calls.get(callId);
     if (existing !== undefined) {
-      if (existing.status === 'completed' && existing.result !== undefined) {
-        return { action: 'return_recorded', result: existing.result };
+      if (existing.status === 'completed') {
+        if (existing.result !== undefined) {
+          return { action: 'return_recorded', result: existing.result };
+        }
+        if (existing.replay !== 'auto') {
+          return {
+            action: 'block',
+            reason: 'requires_reconciliation',
+            sideEffect: existing.sideEffect,
+            replay: existing.replay,
+          };
+        }
       }
       if (existing.status === 'reconciled') {
         return { action: 'return_reconciled', receipt: existing.receipt ?? { reconciled: true } };
@@ -444,7 +468,7 @@ export class ToolReplayPolicyRegistry {
   async markReconciled(callId: string, receipt: JsonValue): Promise<void> {
     const existing = this.calls.get(callId);
     if (existing === undefined) {
-      throw new Error(`Cannot reconcile unknown tool callId: ${callId}`);
+      throw new UnknownToolCallError(callId);
     }
     const updated: StoredToolCallEntry = {
       ...existing,
@@ -524,6 +548,9 @@ export async function openDurablePolicyRuntime(
     operationId: string,
     context?: unknown,
   ): Promise<ExternalOperationReconcileResult> => {
+    if (!toolReplay.hasCall(callId)) {
+      throw new UnknownToolCallError(callId);
+    }
     const res = await reconcilers.reconcile(kind, operationId, context);
     if (res.ok && res.status === 'completed') {
       const receipt: JsonValue = res.receipt !== undefined && isJsonValue(res.receipt)

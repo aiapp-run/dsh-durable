@@ -223,9 +223,11 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       return;
     }
 
-    const query: Record<string, string | undefined> = {};
+    const query: Record<string, string | undefined> = Object.create(null);
     for (const [key, val] of url.searchParams.entries()) {
-      query[key] = val;
+      if (!FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+        query[key] = val;
+      }
     }
 
     const result = await dispatchControlPlaneRequest(

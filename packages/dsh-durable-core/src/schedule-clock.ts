@@ -46,6 +46,10 @@ export class DurableScheduleClock {
 
   async flush(): Promise<void> {
     while (this.pending.size) await Promise.allSettled([...this.pending]);
-    if (this.failure !== undefined) throw this.failure;
+    if (this.failure !== undefined) {
+      const error = this.failure;
+      this.failure = undefined;
+      throw error;
+    }
   }
 }
