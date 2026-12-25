@@ -291,20 +291,32 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
         }
         cursorSeq = seq + 1;
       }
-      options.onEvent?.(event as SessionEvent, sessionId as SessionId);
+      try {
+        options.onEvent?.(event as SessionEvent, sessionId as SessionId);
+      } catch {
+        // Isolate observer callback errors.
+      }
       return;
     }
     if (eventName === 'session/delta') {
       const delta = parseDeltaFrame(parsed);
       if (delta !== undefined) {
-        options.onDelta?.(delta);
+        try {
+          options.onDelta?.(delta);
+        } catch {
+          // Isolate observer callback errors.
+        }
       }
       return;
     }
     if (eventName === 'entity/update') {
       const update = parseEntityUpdateFrame(parsed);
       if (update !== undefined) {
-        options.onEntityUpdate?.(update);
+        try {
+          options.onEntityUpdate?.(update);
+        } catch {
+          // Isolate observer callback errors.
+        }
       }
       return;
     }
@@ -315,10 +327,14 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
         if (nextSeq > cursorSeq) {
           cursorSeq = nextSeq;
         }
-        options.onCaughtUp?.(
-          nextSeq,
-          typeof sessionId === 'string' && sessionId.length > 0 ? (sessionId as SessionId) : undefined,
-        );
+        try {
+          options.onCaughtUp?.(
+            nextSeq,
+            typeof sessionId === 'string' && sessionId.length > 0 ? (sessionId as SessionId) : undefined,
+          );
+        } catch {
+          // Isolate observer callback errors.
+        }
       }
     }
   };

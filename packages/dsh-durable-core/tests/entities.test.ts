@@ -263,7 +263,7 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
     EntityRevisionConflictError,
   );
   const replayEvalAfterRollback = await policy.toolReplay.prepareExecution('c-ent-rollback', 'fail_cas');
-  assert.notEqual(replayEvalAfterRollback.action, 'replay');
+  assert.equal(replayEvalAfterRollback.action, 'block');
   assert.equal(entityStore.get(TodoEntity, 't1', sid)?.rev, 2);
   await rollbackRunner.close();
 

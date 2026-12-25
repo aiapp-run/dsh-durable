@@ -179,3 +179,52 @@ test('createDurableSseClient reconnects with afterSeq cursor and deduplicates ac
     await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
   }
 });
+
+test('createDurableSseClient isolates observer callbacks throwing RangeError without tearing down stream', async () => {
+  let connCount = 0;
+  const server = createServer((_req, res) => {
+    connCount += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: session/event\ndata: ${JSON.stringify({ sessionId: 's-iso', event: { seq: 0, type: 'a' } })}\n\n`);
+    res.write(
+      `event: entity/update\ndata: ${JSON.stringify({ sessionId: 's-iso', entityType: 'plugin:app/todo', entityId: 't1', op: 'put', rev: 1 })}\n\n`,
+    );
+    res.write(`event: session/event\ndata: ${JSON.stringify({ sessionId: 's-iso', event: { seq: 1, type: 'b' } })}\n\n`);
+    res.write(`event: session/caught_up\ndata: ${JSON.stringify({ sessionId: 's-iso', nextSeq: 2 })}\n\n`);
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+
+  try {
+    const receivedSeqs: number[] = [];
+    let caughtUpSeq = -1;
+    const client = createDurableSseClient({
+      url: `http://127.0.0.1:${port}/sessions/s-iso/events`,
+      reconnect: true,
+      onEvent(ev) {
+        const seq = (ev as { seq: number }).seq;
+        receivedSeqs.push(seq);
+        if (seq === 0) {
+          throw new RangeError('boom in onEvent');
+        }
+      },
+      onEntityUpdate() {
+        throw new RangeError('boom in onEntityUpdate');
+      },
+      onCaughtUp(nextSeq) {
+        caughtUpSeq = nextSeq;
+      },
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (caughtUpSeq === 2) break;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(connCount, 1);
+    assert.notEqual(client.state, 'closed');
+    client.close();
+    assert.deepEqual(receivedSeqs, [0, 1]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});

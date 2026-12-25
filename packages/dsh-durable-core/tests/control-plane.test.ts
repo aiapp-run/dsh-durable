@@ -204,6 +204,75 @@ test('dispatchControlPlaneRequest handles full control plane without HTTP/runtim
   assert.equal(tasksRes.status, 200);
   assert.equal((tasksRes.body as { tasks: unknown[] }).tasks.length, 1);
 
+  // Scoped POST /policy/reconcile enforces tenant/session isolation fail-closed.
+  await policy.toolReplay.prepareExecution('tenant-a-call-1', 'charge_credits', 'tenant-a:s1');
+  const crossTenantReconcile = await dispatchControlPlaneRequest(
+    {
+      sessionPersistence,
+      durableHarness,
+      approvals,
+      policy,
+      turns,
+      scheduler,
+      now: () => 5000,
+    },
+    {
+      method: 'POST',
+      pathname: '/policy/reconcile',
+      query: {},
+      auth: { tenantId: 'tenant-b' },
+      readJsonBody: async () => ({
+        ok: true,
+        value: { callId: 'tenant-a-call-1', kind: 'billing', operationId: 'op-cross' },
+      }),
+    },
+  );
+  assert.equal(crossTenantReconcile.status, 403);
+  const unknownScopedReconcile = await dispatchControlPlaneRequest(
+    {
+      sessionPersistence,
+      durableHarness,
+      approvals,
+      policy,
+      turns,
+      scheduler,
+      now: () => 5000,
+    },
+    {
+      method: 'POST',
+      pathname: '/policy/reconcile',
+      query: {},
+      auth: { tenantId: 'tenant-b' },
+      readJsonBody: async () => ({
+        ok: true,
+        value: { callId: 'nonexistent-call', kind: 'billing', operationId: 'op-unknown' },
+      }),
+    },
+  );
+  assert.equal(unknownScopedReconcile.status, 403);
+  const sameTenantReconcile = await dispatchControlPlaneRequest(
+    {
+      sessionPersistence,
+      durableHarness,
+      approvals,
+      policy,
+      turns,
+      scheduler,
+      now: () => 5000,
+    },
+    {
+      method: 'POST',
+      pathname: '/policy/reconcile',
+      query: {},
+      auth: { tenantId: 'tenant-a' },
+      readJsonBody: async () => ({
+        ok: true,
+        value: { callId: 'tenant-a-call-1', kind: 'billing', operationId: 'op-own' },
+      }),
+    },
+  );
+  assert.equal(sameTenantReconcile.status, 200);
+
   await turns.close();
   await scheduler.close();
   await approvals.close();

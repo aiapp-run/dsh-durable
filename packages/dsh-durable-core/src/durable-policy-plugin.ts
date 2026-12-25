@@ -304,6 +304,7 @@ export interface ToolPolicyDeclaration {
 
 interface StoredToolCallEntry {
   readonly callId: string;
+  readonly sessionId?: string;
   readonly toolName: string;
   readonly sideEffect: DurableToolSideEffect;
   readonly replay: DurableToolReplayPolicy;
@@ -344,12 +345,15 @@ function parseStoredToolCall(raw: unknown): StoredToolCallEntry | undefined {
   ) {
     return undefined;
   }
+  const rawSessionId = Reflect.get(raw, 'sessionId');
+  const parsedSessionId = typeof rawSessionId === 'string' && rawSessionId.length > 0 ? rawSessionId : undefined;
   const rawResult = Reflect.get(raw, 'result');
   const parsedResult = rawResult !== undefined ? parseStoredToolResult(rawResult) : undefined;
   const rawReceipt = Reflect.get(raw, 'receipt');
   const parsedReceipt = rawReceipt !== undefined && isJsonValue(rawReceipt) ? rawReceipt : undefined;
   return {
     callId,
+    ...(parsedSessionId !== undefined ? { sessionId: parsedSessionId } : {}),
     toolName,
     sideEffect,
     replay,
@@ -392,7 +396,11 @@ export class ToolReplayPolicyRegistry {
     return this.calls.has(callId);
   }
 
-  async prepareExecution(callId: string, toolName: string): Promise<ToolReplayEvaluation> {
+  getCallSessionId(callId: string): string | undefined {
+    return this.calls.get(callId)?.sessionId;
+  }
+
+  async prepareExecution(callId: string, toolName: string, sessionId?: string): Promise<ToolReplayEvaluation> {
     if (!callId) {
       throw new TypeError('callId must be a non-empty string');
     }
@@ -429,6 +437,7 @@ export class ToolReplayPolicyRegistry {
 
     const entry: StoredToolCallEntry = {
       callId,
+      ...(sessionId !== undefined && sessionId.length > 0 ? { sessionId } : {}),
       toolName,
       sideEffect: policy.sideEffect,
       replay: policy.replay,

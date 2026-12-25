@@ -985,7 +985,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         }
       }
 
-      const verdict = await options.policy.toolReplay.prepareExecution(call.callId, call.name);
+      const verdict = await options.policy.toolReplay.prepareExecution(call.callId, call.name, sessionId);
       if (verdict.action === 'return_recorded') {
         const replayedAt = now();
         const ev = buildToolResultEvent(seqRef.value++, replayedAt, current.turn, current.step, call.callId, verdict.result);

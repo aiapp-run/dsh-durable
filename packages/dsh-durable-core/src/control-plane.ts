@@ -96,7 +96,9 @@ export interface ControlPlaneDeps {
     cancel: DurableToolApprovalLedger['cancel'];
     purgeSession?: DurableToolApprovalLedger['purgeSession'];
   };
-  readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+  readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'> & {
+    readonly toolReplay?: Pick<DurablePolicyRuntime['toolReplay'], 'getCallSessionId'>;
+  };
   readonly turns?: Pick<
     DurableTurnRunner,
     'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
@@ -1070,6 +1072,12 @@ export async function dispatchControlPlaneRequest(
       operationIdRaw.length === 0
     ) {
       return { status: 400, body: { error: 'invalid_reconcile_payload' } };
+    }
+    if (hasAuthScope(req.auth)) {
+      const ownerSessionId = policy.toolReplay?.getCallSessionId(callIdRaw);
+      if (ownerSessionId === undefined || !isSessionAuthorized(req.auth, ownerSessionId)) {
+        return { status: 403, body: { error: 'forbidden' } };
+      }
     }
     const contextRaw = Reflect.get(body.value, 'context');
     try {
