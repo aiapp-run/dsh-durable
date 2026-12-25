@@ -224,6 +224,14 @@ export function createDshDurableObjectFetchHandler(
       if (afterSeq === undefined) {
         return jsonResponse(400, { error: 'invalid_after_seq' });
       }
+      const rawAfterEntitySeq = url.searchParams.get('afterEntitySeq');
+      let afterEntitySeq: number | undefined;
+      if (rawAfterEntitySeq !== null) {
+        afterEntitySeq = parseNonNegativeSafeIntParam(rawAfterEntitySeq, 0);
+        if (afterEntitySeq === undefined) {
+          return jsonResponse(400, { error: 'invalid_after_entity_seq' });
+        }
+      }
       const sessionId = rawSessionId as SessionId;
       const snapshot = await sessionPersistence.stat(sessionId);
       if (snapshot === undefined) {
@@ -231,7 +239,7 @@ export function createDshDurableObjectFetchHandler(
       }
       const pair = createPair();
       try {
-        await websocketBridge.attachSocket(pair.server, sessionId, afterSeq);
+        await websocketBridge.attachSocket(pair.server, sessionId, afterSeq, afterEntitySeq);
       } catch (error) {
         try {
           pair.server.close(1011, 'attach_failed');

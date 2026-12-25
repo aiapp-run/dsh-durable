@@ -416,6 +416,78 @@ test('createHibernatableSessionBridge serializes concurrent session/resume calls
   sql.close();
 });
 
+test('createHibernatableSessionBridge replays missed entity changes via afterEntitySeq and session/resume', async () => {
+  const sql = createTestSql();
+  const hub = createFakeDoSocketHub();
+  const sock = hub.addSocket();
+  const rt = await createDshDurableObjectRuntime({
+    state: {
+      blockConcurrencyWhile: fn => fn(),
+      waitUntil: () => {},
+      acceptWebSocket: hub.state.acceptWebSocket,
+      getWebSockets: hub.state.getWebSockets,
+    },
+    storage: {
+      sql: sql.sql,
+      transactionSync: sql.transactionSync,
+      sync: sql.sync,
+      get: async () => undefined,
+      put: async () => {},
+      delete: async () => false,
+      list: async () => new Map<string, unknown>(),
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+    } as never,
+  });
+
+  const sid = 'ws-ent-1' as SessionId;
+  const h = await rt.sessionPersistence.create({
+    version: 4,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await h.close();
+
+  await rt.entityStore.putRaw({
+    scope: 'session',
+    sessionId: sid,
+    entityType: 'plugin:app/todo',
+    entityId: 't1',
+    value: { title: 'first' },
+  });
+  await rt.entityStore.putRaw({
+    scope: 'session',
+    sessionId: sid,
+    entityType: 'plugin:app/todo',
+    entityId: 't2',
+    value: { title: 'second' },
+  });
+
+  const res = await rt.websocketBridge!.attachSocket(sock.ws, sid, 0, 1);
+  assert.equal(res.nextEntitySeq, 2);
+  assert.equal(res.entitySyncTruncated, false);
+  assert.deepEqual(
+    sock.sent.map(f => Reflect.get(f as object, 'type')),
+    ['entity/update', 'session/caught_up'],
+  );
+  assert.equal((sock.sent[0] as { entityId: string; entitySeq: number }).entityId, 't2');
+  assert.equal((sock.sent[0] as { entityId: string; entitySeq: number }).entitySeq, 1);
+
+  sock.sent.length = 0;
+  await rt.websocketBridge!.handleWebSocketMessage(
+    sock.ws,
+    JSON.stringify({ type: 'session/resume', afterSeq: 0, afterEntitySeq: 0 }),
+  );
+  assert.deepEqual(
+    sock.sent.map(f => Reflect.get(f as object, 'type')),
+    ['entity/update', 'entity/update', 'session/caught_up'],
+  );
+
+  await rt.hibernate();
+  sql.close();
+});
+
 test('createHibernatableSessionBridge broadcasts session/delta and presence/update across attach and close', async () => {
   const sql = createTestSql();
   const ctx = new Context();
@@ -460,5 +532,77 @@ test('createHibernatableSessionBridge broadcasts session/delta and presence/upda
 
   bridge.dispose();
   await ctx.fiber.dispose();
+  sql.close();
+});
+
+test('createHibernatableSessionBridge replays missed entity changes via afterEntitySeq and session/resume', async () => {
+  const sql = createTestSql();
+  const hub = createFakeDoSocketHub();
+  const sock = hub.addSocket();
+  const rt = await createDshDurableObjectRuntime({
+    state: {
+      blockConcurrencyWhile: fn => fn(),
+      waitUntil: () => {},
+      acceptWebSocket: hub.state.acceptWebSocket,
+      getWebSockets: hub.state.getWebSockets,
+    },
+    storage: {
+      sql: sql.sql,
+      transactionSync: sql.transactionSync,
+      sync: sql.sync,
+      get: async () => undefined,
+      put: async () => {},
+      delete: async () => false,
+      list: async () => new Map<string, unknown>(),
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+    } as never,
+  });
+
+  const sid = 'ws-ent-1' as SessionId;
+  const h = await rt.sessionPersistence.create({
+    version: 4,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await h.close();
+
+  await rt.entityStore.putRaw({
+    scope: 'session',
+    sessionId: sid,
+    entityType: 'plugin:app/todo',
+    entityId: 't1',
+    value: { title: 'first' },
+  });
+  await rt.entityStore.putRaw({
+    scope: 'session',
+    sessionId: sid,
+    entityType: 'plugin:app/todo',
+    entityId: 't2',
+    value: { title: 'second' },
+  });
+
+  const res = await rt.websocketBridge!.attachSocket(sock.ws, sid, 0, 1);
+  assert.equal(res.nextEntitySeq, 2);
+  assert.equal(res.entitySyncTruncated, false);
+  assert.deepEqual(
+    sock.sent.map(f => Reflect.get(f as object, 'type')),
+    ['entity/update', 'session/caught_up'],
+  );
+  assert.equal((sock.sent[0] as { entityId: string; entitySeq: number }).entityId, 't2');
+  assert.equal((sock.sent[0] as { entityId: string; entitySeq: number }).entitySeq, 1);
+
+  sock.sent.length = 0;
+  await rt.websocketBridge!.handleWebSocketMessage(
+    sock.ws,
+    JSON.stringify({ type: 'session/resume', afterSeq: 0, afterEntitySeq: 0 }),
+  );
+  assert.deepEqual(
+    sock.sent.map(f => Reflect.get(f as object, 'type')),
+    ['entity/update', 'entity/update', 'session/caught_up'],
+  );
+
+  await rt.hibernate();
   sql.close();
 });

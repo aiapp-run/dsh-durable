@@ -320,6 +320,7 @@ export async function createDshDurableObjectRuntime(
               sessionPersistence,
               durableHarness,
               sessionStream: durableHarness.events,
+              entityStore,
             })
           : undefined;
 

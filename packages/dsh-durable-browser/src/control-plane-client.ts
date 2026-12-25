@@ -32,6 +32,7 @@ export class DurableControlPlaneHttpError extends Error {
 export interface DurableControlPlaneSubscription {
   getState(): string;
   getLastSeq(): number;
+  getLastEntitySeq?(): number | undefined;
   close(): void;
 }
 
@@ -39,12 +40,14 @@ export type DurableControlPlaneSubscribeOptions =
   | ({
       readonly transport?: 'ws';
       readonly afterSeq?: number;
+      readonly afterEntitySeq?: number;
       readonly wsToken?: string;
-    } & Omit<DurableSessionClientOptions, 'url' | 'initialAfterSeq'>)
+    } & Omit<DurableSessionClientOptions, 'url' | 'initialAfterSeq' | 'initialAfterEntitySeq'>)
   | ({
       readonly transport: 'sse';
       readonly afterSeq?: number;
-    } & Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq'>);
+      readonly afterEntitySeq?: number;
+    } & Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq' | 'initialAfterEntitySeq'>);
 
 export interface DurableControlPlaneClientOptions {
   readonly baseUrl: string;
@@ -131,6 +134,25 @@ export interface DurableControlPlaneClient {
     query?: { readonly expectedRev?: number },
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly deleted: boolean; readonly entityType: string; readonly entityId: string }>;
+  listEntityChanges(
+    sessionId: string,
+    query?: { readonly afterEntitySeq?: number; readonly limit?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{
+    readonly changes: readonly Record<string, unknown>[];
+    readonly nextEntitySeq: number;
+    readonly hasMore: boolean;
+    readonly truncated: boolean;
+  }>;
+  listGlobalEntityChanges(
+    query?: { readonly afterEntitySeq?: number; readonly limit?: number },
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{
+    readonly changes: readonly Record<string, unknown>[];
+    readonly nextEntitySeq: number;
+    readonly hasMore: boolean;
+    readonly truncated: boolean;
+  }>;
   forkSession(
     sessionId: string,
     input: { readonly newSessionId: string; readonly atSeq?: number; readonly origin?: 'subagent' | 'side' | 'rewind' },
@@ -243,11 +265,18 @@ export interface DurableControlPlaneClient {
   ): Promise<{ readonly result: unknown }>;
   connectSession(
     sessionId: string,
-    options: Omit<DurableSessionClientOptions, 'url'> & { readonly afterSeq?: number; readonly wsToken?: string },
+    options: Omit<DurableSessionClientOptions, 'url' | 'initialAfterSeq' | 'initialAfterEntitySeq'> & {
+      readonly afterSeq?: number;
+      readonly afterEntitySeq?: number;
+      readonly wsToken?: string;
+    },
   ): DurableSessionClient;
   connectSessionSse(
     sessionId: string,
-    options?: Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq'> & { readonly afterSeq?: number },
+    options?: Omit<DurableSseClientOptions, 'url' | 'initialAfterSeq' | 'initialAfterEntitySeq'> & {
+      readonly afterSeq?: number;
+      readonly afterEntitySeq?: number;
+    },
   ): DurableSseClient;
   subscribeSession(
     sessionId: string,
@@ -425,6 +454,30 @@ export function createDurableControlPlaneClient(
         callOptions,
       );
     },
+    listEntityChanges(sessionId, query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.afterEntitySeq !== undefined) params.set('afterEntitySeq', String(query.afterEntitySeq));
+      if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      const qs = params.toString();
+      return requestJson(
+        'GET',
+        `/sessions/${enc(sessionId)}/entity-changes${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
+    },
+    listGlobalEntityChanges(query, callOptions) {
+      const params = new URLSearchParams();
+      if (query?.afterEntitySeq !== undefined) params.set('afterEntitySeq', String(query.afterEntitySeq));
+      if (query?.limit !== undefined) params.set('limit', String(query.limit));
+      const qs = params.toString();
+      return requestJson(
+        'GET',
+        `/entity-changes${qs.length > 0 ? `?${qs}` : ''}`,
+        undefined,
+        callOptions,
+      );
+    },
     forkSession(sessionId, input, callOptions) {
       return requestJson('POST', `/sessions/${enc(sessionId)}/fork`, input, callOptions);
     },
@@ -486,11 +539,14 @@ export function createDurableControlPlaneClient(
       return requestJson('POST', '/policy/reconcile', input, callOptions);
     },
     connectSession(sessionId, wsOptions) {
-      const { afterSeq, wsToken, ...sessionOptions } = wsOptions;
+      const { afterSeq, afterEntitySeq, wsToken, ...sessionOptions } = wsOptions;
       const wsUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/ws`);
       wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
       if (afterSeq !== undefined) {
         wsUrl.searchParams.set('afterSeq', String(afterSeq));
+      }
+      if (afterEntitySeq !== undefined) {
+        wsUrl.searchParams.set('afterEntitySeq', String(afterEntitySeq));
       }
       if (wsToken !== undefined && wsToken.length > 0) {
         wsUrl.searchParams.set('token', wsToken);
@@ -498,14 +554,18 @@ export function createDurableControlPlaneClient(
       return createDurableSessionClient({
         ...sessionOptions,
         ...(afterSeq !== undefined ? { initialAfterSeq: afterSeq } : {}),
+        ...(afterEntitySeq !== undefined ? { initialAfterEntitySeq: afterEntitySeq } : {}),
         url: wsUrl.toString(),
       });
     },
     connectSessionSse(sessionId, sseOptions = {}) {
-      const { afterSeq, ...rest } = sseOptions;
-      const buildSseUrl = (nextSeq: number): string => {
+      const { afterSeq, afterEntitySeq, ...rest } = sseOptions;
+      const buildSseUrl = (nextSeq: number, nextEntitySeq?: number): string => {
         const sseUrl = new URL(`${baseUrl}/sessions/${enc(sessionId)}/events`);
         sseUrl.searchParams.set('afterSeq', String(nextSeq));
+        if (nextEntitySeq !== undefined) {
+          sseUrl.searchParams.set('afterEntitySeq', String(nextEntitySeq));
+        }
         return sseUrl.toString();
       };
       return createDurableSseClient({
@@ -513,6 +573,7 @@ export function createDurableControlPlaneClient(
         fetch: rest.fetch ?? fetchImpl,
         headers: rest.headers ?? options.headers,
         ...(afterSeq !== undefined ? { initialAfterSeq: afterSeq } : {}),
+        ...(afterEntitySeq !== undefined ? { initialAfterEntitySeq: afterEntitySeq } : {}),
         url: buildSseUrl,
       });
     },
@@ -523,6 +584,7 @@ export function createDurableControlPlaneClient(
         return {
           getState: () => sse.state,
           getLastSeq: () => sse.nextSeq,
+          getLastEntitySeq: () => sse.nextEntitySeq,
           close: () => sse.close(),
         };
       }
@@ -531,6 +593,7 @@ export function createDurableControlPlaneClient(
       return {
         getState: () => ws.state,
         getLastSeq: () => ws.nextSeq,
+        getLastEntitySeq: () => ws.nextEntitySeq,
         close: () => ws.close(),
       };
     },

@@ -337,11 +337,56 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   );
   assert.equal(sessionOnlyAuthGlobal.status, 403);
 
-  // 7. purgeSession removes session-scoped entities while keeping global entities intact
+  // 7. purgeSession removes session-scoped entities & changelog while keeping global entities intact
+  const prePurgeChanges = entityStore.listChanges({ scope: 'session', sessionId: sid, afterEntitySeq: 0 });
+  assert.ok(prePurgeChanges.changes.length >= 2);
+  assert.equal(prePurgeChanges.truncated, false);
   const purged = await entityStore.purgeSession(sid);
   assert.equal(purged, 3);
   assert.equal(entityStore.get(TodoEntity, 't1', sid), undefined);
   assert.equal(entityStore.get(GlobalCounterEntity, 'g1')?.value, 1);
+  const postPurgeChanges = entityStore.listChanges({ scope: 'session', sessionId: sid, afterEntitySeq: 0 });
+  assert.equal(postPurgeChanges.changes.length, 0);
+
+  // 8. Control-plane /sessions/:id/entity-changes & /entity-changes + changelog pruning truncation signal
+  const forkChangesRes = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: `/sessions/${forkId}/entity-changes`,
+      query: { afterEntitySeq: '0' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(forkChangesRes.status, 200);
+  const forkPage = forkChangesRes.body as { changes: Array<{ entityId: string }>; hasMore: boolean };
+  assert.equal(forkPage.changes.some(c => c.entityId === 't1'), true);
+
+  const globalTenantAChanges = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'GET',
+      pathname: '/entity-changes',
+      query: { afterEntitySeq: '0' },
+      auth: { tenantId: 'tenant-a' },
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(globalTenantAChanges.status, 200);
+  assert.equal((globalTenantAChanges.body as { changes: unknown[] }).changes.length, 1);
+
+  const cappedStore = createDurableEntityStore({
+    storage: sql,
+    maxChangelogEntries: 2,
+  });
+  await cappedStore.commit({ tenantId: 'capped' }, tx => {
+    tx.put(GlobalCounterEntity, 'k1', 1);
+    tx.put(GlobalCounterEntity, 'k2', 2);
+    tx.put(GlobalCounterEntity, 'k3', 3);
+  });
+  const truncatedPage = cappedStore.listChanges({ scope: 'global', tenantId: 'capped', afterEntitySeq: 0 });
+  assert.equal(truncatedPage.truncated, true);
+  assert.equal(truncatedPage.changes.length, 2);
 
   await rollbackRunner.close();
   await approvals.close();

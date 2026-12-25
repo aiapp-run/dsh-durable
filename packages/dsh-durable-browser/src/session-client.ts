@@ -26,8 +26,9 @@ export interface DurableWebSocketLike {
 }
 
 export interface DurableSessionClientOptions {
-  readonly url: string | ((nextSeq: number) => string);
+  readonly url: string | ((nextSeq: number, nextEntitySeq?: number) => string);
   readonly initialAfterSeq?: number;
+  readonly initialAfterEntitySeq?: number;
   readonly createSocket?: (url: string) => DurableWebSocketLike;
   readonly maxFrameBytes?: number;
   readonly reconnect?: boolean;
@@ -40,6 +41,7 @@ export interface DurableSessionClientOptions {
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
   readonly onDelta?: (delta: SessionDeltaFrame) => void;
   readonly onEntityUpdate?: (update: EntityUpdateFrame) => void;
+  readonly onEntitySyncTruncated?: (nextEntitySeq: number, sessionId: SessionId) => void;
   readonly onPresence?: (clients: readonly DurablePresenceClient[], sessionId: SessionId) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId: SessionId) => void;
   readonly onHarnessEvent?: (event: DurableHarnessEvent) => void;
@@ -50,8 +52,9 @@ export interface DurableSessionClientOptions {
 export interface DurableSessionClient {
   readonly state: DurableSessionClientState;
   readonly nextSeq: number;
+  readonly nextEntitySeq: number | undefined;
   sendPing(): boolean;
-  requestResume(afterSeq?: number): boolean;
+  requestResume(afterSeq?: number, afterEntitySeq?: number): boolean;
   setPresence(clientId: string, options?: { readonly label?: string; readonly status?: DurablePresenceStatus }): boolean;
   close(): void;
 }
@@ -132,8 +135,17 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       return new WebSocket(url);
     });
 
+  const initialAfterEntitySeq = options.initialAfterEntitySeq;
+  if (
+    initialAfterEntitySeq !== undefined &&
+    (!Number.isSafeInteger(initialAfterEntitySeq) || initialAfterEntitySeq < 0)
+  ) {
+    throw new RangeError(`initialAfterEntitySeq must be a non-negative safe integer`);
+  }
+
   let state: DurableSessionClientState = 'connecting';
   let nextSeq = initialAfterSeq;
+  let nextEntitySeq: number | undefined = initialAfterEntitySeq;
   let closed = false;
   let hasConnectedOnce = false;
   let reconnectAttempt = 0;
@@ -143,8 +155,8 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
   let currentSocket: DurableWebSocketLike | undefined;
   let detachSocketListeners: (() => void) | undefined;
 
-  const resolveUrl = (cursor: number): string => {
-    const resolved = typeof options.url === 'function' ? options.url(cursor) : options.url;
+  const resolveUrl = (cursor: number, entityCursor: number | undefined): string => {
+    const resolved = typeof options.url === 'function' ? options.url(cursor, entityCursor) : options.url;
     if (typeof resolved !== 'string' || resolved.trim().length === 0) {
       throw new TypeError('DurableSessionClient url builder must return a non-empty string');
     }
@@ -235,7 +247,7 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     setState(hasConnectedOnce ? 'reconnecting' : 'connecting');
     let ws: DurableWebSocketLike;
     try {
-      ws = createSocket(resolveUrl(nextSeq));
+      ws = createSocket(resolveUrl(nextSeq, nextEntitySeq));
     } catch (error) {
       if (isRetry) {
         scheduleReconnect();
@@ -252,7 +264,11 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
       reconnectAttempt = 0;
       setState('connected');
       if (isReconnect && sendResumeOnReconnect) {
-        sendFrame({ type: 'session/resume', afterSeq: nextSeq });
+        sendFrame({
+          type: 'session/resume',
+          afterSeq: nextSeq,
+          ...(nextEntitySeq !== undefined ? { afterEntitySeq: nextEntitySeq } : {}),
+        });
       }
       clearHeartbeatTimers();
       if (heartbeatIntervalMs !== undefined && heartbeatTimeoutMs !== undefined) {
@@ -306,6 +322,22 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
           if (parsed.frame.nextSeq > nextSeq) {
             nextSeq = parsed.frame.nextSeq;
           }
+          if (
+            parsed.frame.nextEntitySeq !== undefined &&
+            (nextEntitySeq === undefined || parsed.frame.nextEntitySeq > nextEntitySeq)
+          ) {
+            nextEntitySeq = parsed.frame.nextEntitySeq;
+          }
+          if (parsed.frame.entitySyncTruncated === true) {
+            try {
+              options.onEntitySyncTruncated?.(
+                parsed.frame.nextEntitySeq ?? nextEntitySeq ?? 0,
+                parsed.frame.sessionId,
+              );
+            } catch {
+              // Isolate observer faults.
+            }
+          }
           try {
             options.onCaughtUp?.(parsed.frame.nextSeq, parsed.frame.sessionId);
           } catch {
@@ -330,6 +362,11 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
           break;
         }
         case 'entity/update': {
+          const seq = parsed.frame.entitySeq;
+          if (seq !== undefined) {
+            if (nextEntitySeq !== undefined && seq < nextEntitySeq) return;
+            nextEntitySeq = seq + 1;
+          }
           try {
             options.onEntityUpdate?.(parsed.frame);
           } catch {
@@ -390,17 +427,29 @@ export function createDurableSessionClient(options: DurableSessionClientOptions)
     get nextSeq() {
       return nextSeq;
     },
+    get nextEntitySeq() {
+      return nextEntitySeq;
+    },
     sendPing() {
       return sendFrame({ type: 'ping' });
     },
-    requestResume(afterSeq?: number) {
+    requestResume(afterSeq?: number, afterEntitySeq?: number) {
       const targetSeq = afterSeq ?? nextSeq;
+      const targetEntitySeq = afterEntitySeq ?? nextEntitySeq;
       if (!Number.isSafeInteger(targetSeq) || targetSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(targetSeq)}`);
       }
-      const sent = sendFrame({ type: 'session/resume', afterSeq: targetSeq });
-      if (sent && afterSeq !== undefined) {
-        nextSeq = targetSeq;
+      if (targetEntitySeq !== undefined && (!Number.isSafeInteger(targetEntitySeq) || targetEntitySeq < 0)) {
+        throw new RangeError(`afterEntitySeq must be a non-negative safe integer, got ${String(targetEntitySeq)}`);
+      }
+      const sent = sendFrame({
+        type: 'session/resume',
+        afterSeq: targetSeq,
+        ...(targetEntitySeq !== undefined ? { afterEntitySeq: targetEntitySeq } : {}),
+      });
+      if (sent) {
+        if (afterSeq !== undefined) nextSeq = targetSeq;
+        if (afterEntitySeq !== undefined) nextEntitySeq = targetEntitySeq;
       }
       return sent;
     },

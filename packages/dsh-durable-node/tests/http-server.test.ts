@@ -219,6 +219,40 @@ test('createNodeDurableHttpServer enforces fail-closed authorize and executes tu
     const introspectBody = (await introspectRes.json()) as { queue: unknown[]; subagents: Array<{ status: string }> };
     assert.equal(introspectBody.queue.length, 1);
     assert.equal(introspectBody.subagents[0]?.status, 'completed');
+
+    // Entity mutation + SSE afterEntitySeq catch-up & /entity-changes endpoint.
+    const putEntRes = await fetch(`${url}/sessions/node-turn-s1/entities/plugin:app%2Fnote/n1`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ value: { text: 'hello' } }),
+    });
+    assert.equal(putEntRes.status, 200);
+    const changesRes = await fetch(`${url}/sessions/node-turn-s1/entity-changes?afterEntitySeq=0`, {
+      headers: { 'x-token': 'ok' },
+    });
+    assert.equal(changesRes.status, 200);
+    const changesBody = (await changesRes.json()) as { changes: Array<{ entitySeq: number; entityId: string }>; nextEntitySeq: number };
+    assert.equal(changesBody.changes.length, 1);
+    assert.equal(changesBody.changes[0]?.entityId, 'n1');
+
+    const sseAc = new AbortController();
+    const sseRes = await fetch(`${url}/sessions/node-turn-s1/events?afterSeq=0&afterEntitySeq=0`, {
+      headers: { 'x-token': 'ok' },
+      signal: sseAc.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body!.getReader();
+    let sseText = '';
+    for (let i = 0; i < 20; i += 1) {
+      const chunk = await sseReader.read();
+      if (chunk.done) break;
+      sseText += new TextDecoder('utf-8', { fatal: true }).decode(chunk.value);
+      if (sseText.includes('event: session/caught_up')) break;
+    }
+    sseAc.abort();
+    assert.ok(sseText.includes('event: entity/update'));
+    assert.ok(sseText.includes('"entitySeq":0'));
+    assert.ok(sseText.includes('"nextEntitySeq":1'));
   } finally {
     await httpServer.close();
     await runtime.shutdown();

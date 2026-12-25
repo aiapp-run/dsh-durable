@@ -43,6 +43,7 @@ export interface DurableEntityRecord<T = unknown> {
 }
 
 export interface DurableEntityChange {
+  readonly entitySeq: number;
   readonly scope: DurableEntityScope;
   readonly sessionId?: SessionId;
   readonly entityType: string;
@@ -50,6 +51,13 @@ export interface DurableEntityChange {
   readonly op: 'put' | 'delete';
   readonly rev: number;
   readonly value?: unknown;
+}
+
+export interface DurableEntityChangesPage {
+  readonly changes: readonly DurableEntityChange[];
+  readonly nextEntitySeq: number;
+  readonly hasMore: boolean;
+  readonly truncated: boolean;
 }
 
 export class EntityRevisionConflictError extends Error {
@@ -120,6 +128,8 @@ export interface DurableEntityStoreOptions {
   readonly isSessionWriteOwned?: (sessionId: SessionId) => boolean;
   readonly onSessionEvents?: (sessionId: SessionId, events: readonly SessionEvent[]) => void;
   readonly onEntityChanges?: (changes: readonly DurableEntityChange[]) => void;
+  readonly maxChangelogEntries?: number;
+  readonly changelogRetentionMs?: number;
   readonly now?: () => number;
 }
 
@@ -171,6 +181,13 @@ export interface DurableEntityStore {
     readonly entityId: string;
     readonly expectedRev?: number;
   }): Promise<boolean>;
+  listChanges(input: {
+    readonly scope: DurableEntityScope;
+    readonly sessionId?: SessionId;
+    readonly tenantId?: string;
+    readonly afterEntitySeq?: number;
+    readonly limit?: number;
+  }): DurableEntityChangesPage;
   forkSessionEntities(sourceSessionId: SessionId, newSessionId: SessionId): Promise<number>;
   purgeSession(sessionId: SessionId): Promise<number>;
 }
@@ -184,6 +201,19 @@ interface EntityRow extends Record<string, DurableSqlValue> {
   payload_json: string;
   created_at: number;
   updated_at: number;
+}
+
+interface EntityChangelogRow extends Record<string, DurableSqlValue> {
+  entity_seq: number;
+  scope_key: string;
+  scope: string;
+  session_id: string | null;
+  entity_type: string;
+  entity_id: string;
+  op: string;
+  rev: number;
+  payload_json: string | null;
+  created_at: number;
 }
 
 function validateEntityType(entityType: string): void {
@@ -297,6 +327,14 @@ export function defineDurableEntity<T>(spec: DurableEntityDefinition<T>): Durabl
 export function createDurableEntityStore(options: DurableEntityStoreOptions): DurableEntityStore {
   const { storage } = options;
   const now = options.now ?? (() => Date.now());
+  const maxChangelogEntries = options.maxChangelogEntries;
+  const changelogRetentionMs = options.changelogRetentionMs;
+  if (maxChangelogEntries !== undefined && (!Number.isSafeInteger(maxChangelogEntries) || maxChangelogEntries < 1)) {
+    throw new RangeError(`maxChangelogEntries must be a positive safe integer, got ${String(maxChangelogEntries)}`);
+  }
+  if (changelogRetentionMs !== undefined && (!Number.isSafeInteger(changelogRetentionMs) || changelogRetentionMs < 1)) {
+    throw new RangeError(`changelogRetentionMs must be a positive safe integer, got ${String(changelogRetentionMs)}`);
+  }
   const registry = new Map<string, DurableEntityDefinition<unknown>>();
 
   storage.sql.exec(
@@ -316,6 +354,127 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     `CREATE INDEX IF NOT EXISTS idx_dsh_durable_entities_type_updated
       ON dsh_durable_entities (scope_key, entity_type, updated_at DESC)`,
   );
+  storage.sql.exec(
+    `CREATE TABLE IF NOT EXISTS dsh_durable_entity_meta (
+      key TEXT PRIMARY KEY,
+      value INTEGER NOT NULL
+    )`,
+  );
+  storage.sql.exec(
+    `INSERT INTO dsh_durable_entity_meta (key, value) VALUES ('next_entity_seq', 0) ON CONFLICT(key) DO NOTHING`,
+  );
+  storage.sql.exec(
+    `INSERT INTO dsh_durable_entity_meta (key, value) VALUES ('min_retained_entity_seq', 0) ON CONFLICT(key) DO NOTHING`,
+  );
+  storage.sql.exec(
+    `CREATE TABLE IF NOT EXISTS dsh_durable_entity_changelog (
+      entity_seq INTEGER PRIMARY KEY,
+      scope_key TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      session_id TEXT,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      op TEXT NOT NULL,
+      rev INTEGER NOT NULL,
+      payload_json TEXT,
+      created_at INTEGER NOT NULL
+    )`,
+  );
+  storage.sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_dsh_durable_entity_changelog_scope_seq
+      ON dsh_durable_entity_changelog (scope_key, entity_seq ASC)`,
+  );
+
+  const getMetaSeq = (key: string): number => {
+    const row = storage.sql
+      .exec<{ value: number }>('SELECT value FROM dsh_durable_entity_meta WHERE key = ?', key)
+      .toArray()[0];
+    return row?.value ?? 0;
+  };
+
+  const allocateEntitySeq = (): number => {
+    const current = getMetaSeq('next_entity_seq');
+    storage.sql.exec(
+      `INSERT INTO dsh_durable_entity_meta (key, value) VALUES ('next_entity_seq', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      current + 1,
+    );
+    return current;
+  };
+
+  const recordChangelog = (entry: {
+    readonly entitySeq: number;
+    readonly scopeKey: string;
+    readonly scope: DurableEntityScope;
+    readonly sessionId: SessionId | undefined;
+    readonly entityType: string;
+    readonly entityId: string;
+    readonly op: 'put' | 'delete';
+    readonly rev: number;
+    readonly payloadJson: string | null;
+    readonly createdAt: number;
+  }): void => {
+    storage.sql.exec(
+      `INSERT INTO dsh_durable_entity_changelog (
+        entity_seq, scope_key, scope, session_id, entity_type, entity_id, op, rev, payload_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      entry.entitySeq,
+      entry.scopeKey,
+      entry.scope,
+      entry.scope === 'session' && entry.sessionId !== undefined ? entry.sessionId : null,
+      entry.entityType,
+      entry.entityId,
+      entry.op,
+      entry.rev,
+      entry.payloadJson,
+      entry.createdAt,
+    );
+  };
+
+  const pruneChangelog = (): void => {
+    if (changelogRetentionMs === undefined && maxChangelogEntries === undefined) return;
+    let maxPrunedSeq = -1;
+    if (changelogRetentionMs !== undefined) {
+      const cutoff = now() - changelogRetentionMs;
+      const pruned = storage.sql
+        .exec<{ entity_seq: number }>(
+          'DELETE FROM dsh_durable_entity_changelog WHERE created_at <= ? RETURNING entity_seq',
+          cutoff,
+        )
+        .toArray();
+      for (const row of pruned) {
+        if (row.entity_seq > maxPrunedSeq) maxPrunedSeq = row.entity_seq;
+      }
+    }
+    if (maxChangelogEntries !== undefined) {
+      const countRow = storage.sql
+        .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM dsh_durable_entity_changelog')
+        .toArray()[0];
+      const cnt = countRow?.cnt ?? 0;
+      if (cnt > maxChangelogEntries) {
+        const excess = cnt - maxChangelogEntries;
+        const pruned = storage.sql
+          .exec<{ entity_seq: number }>(
+            `DELETE FROM dsh_durable_entity_changelog
+             WHERE entity_seq IN (SELECT entity_seq FROM dsh_durable_entity_changelog ORDER BY entity_seq ASC LIMIT ?)
+             RETURNING entity_seq`,
+            excess,
+          )
+          .toArray();
+        for (const row of pruned) {
+          if (row.entity_seq > maxPrunedSeq) maxPrunedSeq = row.entity_seq;
+        }
+      }
+    }
+    if (maxPrunedSeq >= 0) {
+      const nextMin = Math.max(getMetaSeq('min_retained_entity_seq'), maxPrunedSeq + 1);
+      storage.sql.exec(
+        `INSERT INTO dsh_durable_entity_meta (key, value) VALUES ('min_retained_entity_seq', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        nextMin,
+      );
+    }
+  };
 
   for (const def of options.definitions ?? []) {
     registry.set(def.type, def);
@@ -471,6 +630,20 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       ts,
     );
 
+    const entitySeq = allocateEntitySeq();
+    recordChangelog({
+      entitySeq,
+      scopeKey,
+      scope,
+      sessionId,
+      entityType,
+      entityId,
+      op: 'put',
+      rev: nextRev,
+      payloadJson: encoded,
+      createdAt: ts,
+    });
+
     const record: DurableEntityRecord<T> = {
       scope,
       ...(scope === 'session' && sessionId !== undefined ? { sessionId } : {}),
@@ -483,6 +656,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       updatedAt: ts,
     };
     changes.push({
+      entitySeq,
       scope,
       ...(scope === 'session' && sessionId !== undefined ? { sessionId } : {}),
       entityType,
@@ -532,7 +706,22 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       entityType,
       entityId,
     );
+    const ts = now();
+    const entitySeq = allocateEntitySeq();
+    recordChangelog({
+      entitySeq,
+      scopeKey,
+      scope,
+      sessionId,
+      entityType,
+      entityId,
+      op: 'delete',
+      rev: existing.rev,
+      payloadJson: null,
+      createdAt: ts,
+    });
     changes.push({
+      entitySeq,
       scope,
       ...(scope === 'session' && sessionId !== undefined ? { sessionId } : {}),
       entityType,
@@ -710,6 +899,9 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         }
         throw new TypeError('DurableEntityStore.commit callback must be synchronous (cannot return a Promise)');
       }
+      if (changes.length > 0) {
+        pruneChangelog();
+      }
       return out;
     });
 
@@ -790,6 +982,66 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
       );
       return res.result;
     },
+    listChanges(input) {
+      const afterEntitySeq = input.afterEntitySeq ?? 0;
+      if (!Number.isSafeInteger(afterEntitySeq) || afterEntitySeq < 0) {
+        throw new RangeError(`afterEntitySeq must be a non-negative safe integer, got ${String(afterEntitySeq)}`);
+      }
+      const limit = input.limit ?? 200;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) {
+        throw new RangeError(`limit must be an integer between 1 and 2000, got ${String(limit)}`);
+      }
+      const scopeKey = validateScopeAndSession(input.scope, input.sessionId, input.tenantId);
+      const minRetained = getMetaSeq('min_retained_entity_seq');
+      const currentNext = getMetaSeq('next_entity_seq');
+      const truncated = afterEntitySeq < minRetained;
+      const rows = storage.sql
+        .exec<EntityChangelogRow>(
+          `SELECT * FROM dsh_durable_entity_changelog
+           WHERE scope_key = ? AND entity_seq >= ?
+           ORDER BY entity_seq ASC
+           LIMIT ?`,
+          scopeKey,
+          afterEntitySeq,
+          limit + 1,
+        )
+        .toArray();
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const decodedChanges: DurableEntityChange[] = pageRows.map(row => {
+        const op = row.op === 'delete' ? 'delete' : 'put';
+        let decodedValue: unknown;
+        if (op === 'put' && row.payload_json !== null) {
+          try {
+            decodedValue = parseSafeJson(row.payload_json, STORAGE_PAYLOAD_BUDGET);
+          } catch (err) {
+            throw new EntityValidationError(
+              `Corrupt changelog JSON for entity "${row.entity_type}:${row.entity_id}"`,
+              err,
+            );
+          }
+        }
+        return {
+          entitySeq: row.entity_seq,
+          scope: row.scope === 'global' ? 'global' : 'session',
+          ...(row.session_id !== null ? { sessionId: row.session_id as SessionId } : {}),
+          entityType: row.entity_type,
+          entityId: row.entity_id,
+          op,
+          rev: row.rev,
+          ...(decodedValue !== undefined ? { value: decodedValue } : {}),
+        };
+      });
+      const nextEntitySeq = hasMore
+        ? decodedChanges[decodedChanges.length - 1]!.entitySeq + 1
+        : Math.max(afterEntitySeq, currentNext);
+      return {
+        changes: decodedChanges,
+        nextEntitySeq,
+        hasMore,
+        truncated,
+      };
+    },
     async forkSessionEntities(sourceSessionId, newSessionId) {
       const sourceScope = `session:${sourceSessionId}`;
       const targetScope = `session:${newSessionId}`;
@@ -815,7 +1067,23 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
             ts,
             ts,
           );
+          const entitySeq = allocateEntitySeq();
+          recordChangelog({
+            entitySeq,
+            scopeKey: targetScope,
+            scope: 'session',
+            sessionId: newSessionId,
+            entityType: row.entity_type,
+            entityId: row.entity_id,
+            op: 'put',
+            rev: 1,
+            payloadJson: row.payload_json,
+            createdAt: ts,
+          });
           count += 1;
+        }
+        if (count > 0) {
+          pruneChangelog();
         }
         return count;
       });
@@ -834,6 +1102,7 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
         if (cnt > 0) {
           storage.sql.exec('DELETE FROM dsh_durable_entities WHERE scope_key = ?', scopeKey);
         }
+        storage.sql.exec('DELETE FROM dsh_durable_entity_changelog WHERE scope_key = ?', scopeKey);
         return cnt;
       });
       if (deletedCount > 0) {

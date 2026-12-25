@@ -30,12 +30,13 @@ export class DurableSseHttpError extends Error {
 }
 
 export interface DurableSseClientOptions {
-  readonly url: string | ((afterSeq: number) => string);
+  readonly url: string | ((afterSeq: number, afterEntitySeq?: number) => string);
   readonly fetch?: typeof globalThis.fetch;
   readonly headers?:
     | Readonly<Record<string, string>>
     | (() => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>);
   readonly initialAfterSeq?: number;
+  readonly initialAfterEntitySeq?: number;
   readonly maxEventBytes?: number;
   readonly reconnect?: boolean;
   readonly reconnectBaseDelayMs?: number;
@@ -45,6 +46,7 @@ export interface DurableSseClientOptions {
   readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
   readonly onDelta?: (delta: SessionDeltaFrame) => void;
   readonly onEntityUpdate?: (update: EntityUpdateFrame) => void;
+  readonly onEntitySyncTruncated?: (nextEntitySeq: number, sessionId?: SessionId) => void;
   readonly onCaughtUp?: (nextSeq: number, sessionId?: SessionId) => void;
   readonly onStateChange?: (state: DurableSseClientState) => void;
   readonly onError?: (error: unknown) => void;
@@ -53,6 +55,7 @@ export interface DurableSseClientOptions {
 export interface DurableSseClient {
   readonly state: DurableSseClientState;
   readonly nextSeq: number;
+  readonly nextEntitySeq: number | undefined;
   close(): void;
 }
 
@@ -119,6 +122,7 @@ function parseDeltaFrame(raw: unknown): SessionDeltaFrame | undefined {
 
 function parseEntityUpdateFrame(raw: unknown): EntityUpdateFrame | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const entitySeq = Reflect.get(raw, 'entitySeq');
   const sessionId = Reflect.get(raw, 'sessionId');
   const entityType = Reflect.get(raw, 'entityType');
   const entityId = Reflect.get(raw, 'entityId');
@@ -126,6 +130,7 @@ function parseEntityUpdateFrame(raw: unknown): EntityUpdateFrame | undefined {
   const rev = Reflect.get(raw, 'rev');
   const value = Reflect.get(raw, 'value');
   if (
+    (entitySeq !== undefined && (typeof entitySeq !== 'number' || !Number.isSafeInteger(entitySeq) || entitySeq < 0)) ||
     typeof sessionId !== 'string' ||
     sessionId.length === 0 ||
     typeof entityType !== 'string' ||
@@ -141,6 +146,7 @@ function parseEntityUpdateFrame(raw: unknown): EntityUpdateFrame | undefined {
   }
   return {
     type: 'entity/update',
+    ...(entitySeq !== undefined ? { entitySeq } : {}),
     sessionId: sessionId as SessionId,
     entityType,
     entityId,
@@ -178,6 +184,15 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
   if (!Number.isSafeInteger(initialAfterSeq) || initialAfterSeq < 0) {
     throw new RangeError(`initialAfterSeq must be a non-negative safe integer, got ${String(initialAfterSeq)}`);
   }
+  const initialAfterEntitySeq = options.initialAfterEntitySeq;
+  if (
+    initialAfterEntitySeq !== undefined &&
+    (!Number.isSafeInteger(initialAfterEntitySeq) || initialAfterEntitySeq < 0)
+  ) {
+    throw new RangeError(
+      `initialAfterEntitySeq must be a non-negative safe integer, got ${String(initialAfterEntitySeq)}`,
+    );
+  }
 
   const reconnectEnabled = options.reconnect ?? true;
   const reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 250;
@@ -186,6 +201,7 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
 
   let currentState: DurableSseClientState = 'connecting';
   let cursorSeq = initialAfterSeq;
+  let entityCursorSeq: number | undefined = initialAfterEntitySeq;
   let closed = false;
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -248,10 +264,13 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
 
   const buildUrl = (): string => {
     if (typeof options.url === 'function') {
-      return options.url(cursorSeq);
+      return options.url(cursorSeq, entityCursorSeq);
     }
     const parsed = new URL(options.url);
     parsed.searchParams.set('afterSeq', String(cursorSeq));
+    if (entityCursorSeq !== undefined) {
+      parsed.searchParams.set('afterEntitySeq', String(entityCursorSeq));
+    }
     return parsed.toString();
   };
 
@@ -312,6 +331,12 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
     if (eventName === 'entity/update') {
       const update = parseEntityUpdateFrame(parsed);
       if (update !== undefined) {
+        if (update.entitySeq !== undefined) {
+          if (entityCursorSeq !== undefined && update.entitySeq < entityCursorSeq) {
+            return;
+          }
+          entityCursorSeq = update.entitySeq + 1;
+        }
         try {
           options.onEntityUpdate?.(update);
         } catch {
@@ -322,16 +347,37 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
     }
     if (eventName === 'session/caught_up') {
       const nextSeq = Reflect.get(parsed, 'nextSeq');
+      const nextEntitySeq = Reflect.get(parsed, 'nextEntitySeq');
+      const entitySyncTruncated = Reflect.get(parsed, 'entitySyncTruncated');
       const sessionId = Reflect.get(parsed, 'sessionId');
+      const validSessionId =
+        typeof sessionId === 'string' && sessionId.length > 0 ? (sessionId as SessionId) : undefined;
+      if (
+        typeof nextEntitySeq === 'number' &&
+        Number.isSafeInteger(nextEntitySeq) &&
+        nextEntitySeq >= 0 &&
+        (entityCursorSeq === undefined || nextEntitySeq > entityCursorSeq)
+      ) {
+        entityCursorSeq = nextEntitySeq;
+      }
+      if (entitySyncTruncated === true) {
+        try {
+          options.onEntitySyncTruncated?.(
+            typeof nextEntitySeq === 'number' && Number.isSafeInteger(nextEntitySeq) && nextEntitySeq >= 0
+              ? nextEntitySeq
+              : (entityCursorSeq ?? 0),
+            validSessionId,
+          );
+        } catch {
+          // Isolate observer callback errors.
+        }
+      }
       if (typeof nextSeq === 'number' && Number.isSafeInteger(nextSeq) && nextSeq >= 0) {
         if (nextSeq > cursorSeq) {
           cursorSeq = nextSeq;
         }
         try {
-          options.onCaughtUp?.(
-            nextSeq,
-            typeof sessionId === 'string' && sessionId.length > 0 ? (sessionId as SessionId) : undefined,
-          );
+          options.onCaughtUp?.(nextSeq, validSessionId);
         } catch {
           // Isolate observer callback errors.
         }
@@ -581,6 +627,9 @@ export function createDurableSseClient(options: DurableSseClientOptions): Durabl
     },
     get nextSeq() {
       return cursorSeq;
+    },
+    get nextEntitySeq() {
+      return entityCursorSeq;
     },
     close,
   };

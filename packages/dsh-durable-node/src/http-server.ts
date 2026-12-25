@@ -218,6 +218,15 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         sendJson(res, 400, { error: 'invalid_after_seq' });
         return;
       }
+      const rawAfterEntitySeq = url.searchParams.get('afterEntitySeq');
+      let afterEntitySeq: number | undefined;
+      if (rawAfterEntitySeq !== null) {
+        afterEntitySeq = parseNonNegativeSafeIntParam(rawAfterEntitySeq, 0);
+        if (afterEntitySeq === undefined) {
+          sendJson(res, 400, { error: 'invalid_after_entity_seq' });
+          return;
+        }
+      }
       const sessionId = rawSessionId as SessionId;
       const snapshot = await sessionPersistence.stat(sessionId);
       if (snapshot === undefined) {
@@ -285,11 +294,35 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       controller.signal.addEventListener('abort', cleanup, { once: true });
 
       try {
+        let replayingEntities = afterEntitySeq !== undefined && entityStore !== undefined;
+        let lastSentEntitySeq = afterEntitySeq !== undefined ? afterEntitySeq - 1 : -1;
+        const bufferedLiveEntities: Array<{
+          readonly entitySeq: number;
+          readonly entityType: string;
+          readonly entityId: string;
+          readonly op: 'put' | 'delete';
+          readonly rev: number;
+          readonly value?: unknown;
+        }> = [];
+        let entitySyncTruncated: boolean | undefined;
+        let nextEntitySeq: number | undefined;
+
         unsubscribeDeltas = durableHarness.events.subscribeDeltas(sessionId, delta => {
           writeSse('session/delta', delta);
         });
         unsubscribeEntities = durableHarness.events.subscribeEntityChanges(sessionId, change => {
+          if (replayingEntities) {
+            bufferedLiveEntities.push(change);
+            return;
+          }
+          if (afterEntitySeq !== undefined && change.entitySeq <= lastSentEntitySeq) {
+            return;
+          }
+          if (change.entitySeq > lastSentEntitySeq) {
+            lastSentEntitySeq = change.entitySeq;
+          }
           writeSse('entity/update', {
+            entitySeq: change.entitySeq,
             sessionId,
             entityType: change.entityType,
             entityId: change.entityId,
@@ -298,6 +331,56 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
             ...(change.value !== undefined ? { value: change.value } : {}),
           });
         });
+
+        if (replayingEntities && entityStore !== undefined && afterEntitySeq !== undefined) {
+          let cursor = afterEntitySeq;
+          let truncated = false;
+          while (!controller.signal.aborted && !res.writableEnded) {
+            const page = entityStore.listChanges({
+              scope: 'session',
+              sessionId,
+              afterEntitySeq: cursor,
+              limit: 500,
+            });
+            if (page.truncated) {
+              truncated = true;
+            }
+            for (const ch of page.changes) {
+              if (ch.entitySeq < cursor) continue;
+              writeSse('entity/update', {
+                entitySeq: ch.entitySeq,
+                sessionId,
+                entityType: ch.entityType,
+                entityId: ch.entityId,
+                op: ch.op,
+                rev: ch.rev,
+                ...(ch.value !== undefined ? { value: ch.value } : {}),
+              });
+              if (ch.entitySeq > lastSentEntitySeq) {
+                lastSentEntitySeq = ch.entitySeq;
+              }
+            }
+            cursor = page.nextEntitySeq;
+            if (!page.hasMore) break;
+          }
+          for (const ch of bufferedLiveEntities) {
+            if (ch.entitySeq <= lastSentEntitySeq) continue;
+            writeSse('entity/update', {
+              entitySeq: ch.entitySeq,
+              sessionId,
+              entityType: ch.entityType,
+              entityId: ch.entityId,
+              op: ch.op,
+              rev: ch.rev,
+              ...(ch.value !== undefined ? { value: ch.value } : {}),
+            });
+            lastSentEntitySeq = ch.entitySeq;
+          }
+          replayingEntities = false;
+          entitySyncTruncated = truncated;
+          nextEntitySeq = Math.max(cursor, lastSentEntitySeq + 1);
+        }
+
         unsubscribe = await durableHarness.events.subscribeWithCatchUp(sessionId, {
           afterSeq,
           signal: controller.signal,
@@ -305,7 +388,12 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
             writeSse('session/event', { sessionId, event });
           },
           onCatchUpComplete(nextSeq) {
-            writeSse('session/caught_up', { sessionId, nextSeq });
+            writeSse('session/caught_up', {
+              sessionId,
+              nextSeq,
+              ...(nextEntitySeq !== undefined ? { nextEntitySeq } : {}),
+              ...(entitySyncTruncated !== undefined ? { entitySyncTruncated } : {}),
+            });
           },
         });
         if (controller.signal.aborted) {

@@ -228,3 +228,61 @@ test('createDurableSseClient isolates observer callbacks throwing RangeError wit
     await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
   }
 });
+
+test('createDurableSseClient tracks afterEntitySeq across reconnects, deduplicates, and fires onEntitySyncTruncated', async () => {
+  let connCount = 0;
+  const seenAfterEntitySeq: string[] = [];
+  const server = createServer((req, res) => {
+    connCount += 1;
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    seenAfterEntitySeq.push(u.searchParams.get('afterEntitySeq') ?? '');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (connCount === 1) {
+      res.write(
+        `event: entity/update\ndata: ${JSON.stringify({ entitySeq: 0, sessionId: 's-ent', entityType: 'plugin:app/t', entityId: '1', op: 'put', rev: 1 })}\n\n`,
+        () => res.destroy(),
+      );
+      return;
+    }
+    res.write(
+      `event: entity/update\ndata: ${JSON.stringify({ entitySeq: 0, sessionId: 's-ent', entityType: 'plugin:app/t', entityId: '1', op: 'put', rev: 1 })}\n\n`,
+    );
+    res.write(
+      `event: entity/update\ndata: ${JSON.stringify({ entitySeq: 1, sessionId: 's-ent', entityType: 'plugin:app/t', entityId: '2', op: 'put', rev: 1 })}\n\n`,
+    );
+    res.write(
+      `event: session/caught_up\ndata: ${JSON.stringify({ sessionId: 's-ent', nextSeq: 0, nextEntitySeq: 2, entitySyncTruncated: true })}\n\n`,
+    );
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+
+  try {
+    const receivedEntityIds: string[] = [];
+    let truncatedAt = -1;
+    const client = createDurableSseClient({
+      url: `http://127.0.0.1:${port}/sessions/s-ent/events`,
+      initialAfterEntitySeq: 0,
+      reconnectBaseDelayMs: 15,
+      reconnectMaxDelayMs: 30,
+      onEntityUpdate(u) {
+        receivedEntityIds.push(u.entityId);
+      },
+      onEntitySyncTruncated(nextEntitySeq) {
+        truncatedAt = nextEntitySeq;
+      },
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (truncatedAt === 2) break;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(client.nextEntitySeq, 2);
+    client.close();
+    assert.deepEqual(seenAfterEntitySeq, ['0', '1']);
+    assert.deepEqual(receivedEntityIds, ['1', '2']);
+    assert.equal(truncatedAt, 2);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});

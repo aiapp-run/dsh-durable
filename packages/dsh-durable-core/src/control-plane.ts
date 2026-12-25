@@ -301,6 +301,33 @@ export async function dispatchControlPlaneRequest(
       }
     }
 
+    if (segments.length === 3 && segments[2] === 'entity-changes') {
+      if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+      if (entities === undefined) return { status: 501, body: { error: 'entities_unavailable' } };
+      const snapshot = await sessionPersistence.stat(sessionId);
+      if (snapshot === undefined) {
+        return { status: 404, body: { error: 'session_not_found' } };
+      }
+      const afterEntitySeq = parseNonNegativeSafeIntParam(req.query['afterEntitySeq'], 0);
+      if (afterEntitySeq === undefined) {
+        return { status: 400, body: { error: 'invalid_after_entity_seq' } };
+      }
+      const rawLimit = req.query['limit'];
+      const limit = rawLimit !== undefined ? parseNonNegativeSafeIntParam(rawLimit, 0) : undefined;
+      if (rawLimit !== undefined && limit === undefined) {
+        return { status: 400, body: { error: 'invalid_limit' } };
+      }
+      try {
+        const page = entities.listChanges({ scope: 'session', sessionId, afterEntitySeq, limit });
+        return { status: 200, body: page };
+      } catch (error) {
+        if (error instanceof EntityValidationError || error instanceof RangeError) {
+          return { status: 400, body: { error: error.message } };
+        }
+        throw error;
+      }
+    }
+
     if (segments.length >= 4 && segments[2] === 'entities') {
       if (entities === undefined) return { status: 501, body: { error: 'entities_unavailable' } };
       const entityType = decodeRouteSegment(segments[3]!);
@@ -877,6 +904,33 @@ export async function dispatchControlPlaneRequest(
       if (error instanceof RangeError) {
         const status = subagents.get(subagentId) === undefined ? 404 : 409;
         return { status, body: { error: error.message } };
+      }
+      throw error;
+    }
+  }
+
+  if (segments.length === 1 && segments[0] === 'entity-changes') {
+    if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
+    if (entities === undefined) return { status: 501, body: { error: 'entities_unavailable' } };
+    if (hasAuthScope(req.auth) && req.auth?.tenantId === undefined) {
+      return { status: 403, body: { error: 'forbidden' } };
+    }
+    const tenantId = req.auth?.tenantId;
+    const afterEntitySeq = parseNonNegativeSafeIntParam(req.query['afterEntitySeq'], 0);
+    if (afterEntitySeq === undefined) {
+      return { status: 400, body: { error: 'invalid_after_entity_seq' } };
+    }
+    const rawLimit = req.query['limit'];
+    const limit = rawLimit !== undefined ? parseNonNegativeSafeIntParam(rawLimit, 0) : undefined;
+    if (rawLimit !== undefined && limit === undefined) {
+      return { status: 400, body: { error: 'invalid_limit' } };
+    }
+    try {
+      const page = entities.listChanges({ scope: 'global', tenantId, afterEntitySeq, limit });
+      return { status: 200, body: page };
+    } catch (error) {
+      if (error instanceof EntityValidationError || error instanceof RangeError) {
+        return { status: 400, body: { error: error.message } };
       }
       throw error;
     }

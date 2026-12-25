@@ -17,7 +17,7 @@ export interface DurablePresenceClient {
 
 export type DurableWsClientFrame =
   | { readonly type: 'ping' }
-  | { readonly type: 'session/resume'; readonly afterSeq: number }
+  | { readonly type: 'session/resume'; readonly afterSeq: number; readonly afterEntitySeq?: number }
   | {
       readonly type: 'presence/set';
       readonly clientId: string;
@@ -28,7 +28,13 @@ export type DurableWsClientFrame =
 export type DurableWsServerFrame =
   | { readonly type: 'pong' }
   | { readonly type: 'session/event'; readonly sessionId: SessionId; readonly event: SessionEvent }
-  | { readonly type: 'session/caught_up'; readonly sessionId: SessionId; readonly nextSeq: number }
+  | {
+      readonly type: 'session/caught_up';
+      readonly sessionId: SessionId;
+      readonly nextSeq: number;
+      readonly nextEntitySeq?: number;
+      readonly entitySyncTruncated?: boolean;
+    }
   | {
       readonly type: 'session/delta';
       readonly sessionId: SessionId;
@@ -40,6 +46,7 @@ export type DurableWsServerFrame =
   | { readonly type: 'presence/update'; readonly sessionId: SessionId; readonly clients: readonly DurablePresenceClient[] }
   | {
       readonly type: 'entity/update';
+      readonly entitySeq?: number;
       readonly sessionId: SessionId;
       readonly entityType: string;
       readonly entityId: string;
@@ -225,7 +232,22 @@ export function parseClientWsFrame(
         message: 'session/resume requires a non-negative safe integer afterSeq',
       };
     }
-    return { ok: true, frame: { type: 'session/resume', afterSeq } };
+    const afterEntitySeq = Reflect.get(json.record, 'afterEntitySeq');
+    if (afterEntitySeq !== undefined && !isNonNegativeSafeInt(afterEntitySeq)) {
+      return {
+        ok: false,
+        code: 'INVALID_FRAME',
+        message: 'session/resume afterEntitySeq must be a non-negative safe integer',
+      };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'session/resume',
+        afterSeq,
+        ...(afterEntitySeq !== undefined ? { afterEntitySeq } : {}),
+      },
+    };
   }
   if (type === 'presence/set') {
     const clientId = Reflect.get(json.record, 'clientId');
@@ -294,12 +316,16 @@ export function parseServerWsFrame(
   if (type === 'session/caught_up') {
     const sessionId = Reflect.get(json.record, 'sessionId');
     const nextSeq = Reflect.get(json.record, 'nextSeq');
+    const nextEntitySeq = Reflect.get(json.record, 'nextEntitySeq');
+    const entitySyncTruncated = Reflect.get(json.record, 'entitySyncTruncated');
     if (
       typeof sessionId !== 'string' ||
       sessionId.length === 0 ||
       typeof nextSeq !== 'number' ||
       !Number.isSafeInteger(nextSeq) ||
-      nextSeq < 0
+      nextSeq < 0 ||
+      (nextEntitySeq !== undefined && !isNonNegativeSafeInt(nextEntitySeq)) ||
+      (entitySyncTruncated !== undefined && typeof entitySyncTruncated !== 'boolean')
     ) {
       return { ok: false, code: 'INVALID_FRAME', message: 'Invalid session/caught_up frame' };
     }
@@ -309,6 +335,8 @@ export function parseServerWsFrame(
         type: 'session/caught_up',
         sessionId: sessionId as SessionId,
         nextSeq,
+        ...(nextEntitySeq !== undefined ? { nextEntitySeq } : {}),
+        ...(entitySyncTruncated !== undefined ? { entitySyncTruncated } : {}),
       },
     };
   }
@@ -342,6 +370,7 @@ export function parseServerWsFrame(
   }
 
   if (type === 'entity/update') {
+    const entitySeq = Reflect.get(json.record, 'entitySeq');
     const sessionId = Reflect.get(json.record, 'sessionId');
     const entityType = Reflect.get(json.record, 'entityType');
     const entityId = Reflect.get(json.record, 'entityId');
@@ -349,6 +378,7 @@ export function parseServerWsFrame(
     const rev = Reflect.get(json.record, 'rev');
     const value = Reflect.get(json.record, 'value');
     if (
+      (entitySeq !== undefined && !isNonNegativeSafeInt(entitySeq)) ||
       !isNonEmptyString(sessionId) ||
       !isNonEmptyString(entityType) ||
       !isNonEmptyString(entityId) ||
@@ -361,6 +391,7 @@ export function parseServerWsFrame(
       ok: true,
       frame: {
         type: 'entity/update',
+        ...(entitySeq !== undefined ? { entitySeq } : {}),
         sessionId: sessionId as SessionId,
         entityType,
         entityId,

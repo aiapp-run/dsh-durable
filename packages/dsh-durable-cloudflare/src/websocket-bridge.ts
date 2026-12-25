@@ -3,6 +3,8 @@ import {
   DEFAULT_WS_MAX_FRAME_BYTES,
   FORBIDDEN_PROTOTYPE_KEYS,
   parseClientWsFrame,
+  type DurableEntityChange,
+  type DurableEntityStore,
   type DurableHarness,
   type DurableHarnessEvent,
   type DurablePresenceClient,
@@ -20,6 +22,7 @@ export interface HibernatableSessionAttachment {
   readonly v: 1;
   readonly sessionId: SessionId;
   readonly lastSentSeq: number;
+  readonly lastSentEntitySeq?: number;
   readonly presence?: DurablePresenceClient;
 }
 
@@ -29,11 +32,17 @@ export interface HibernatableSessionBridgeOptions {
   readonly durableHarness?: Pick<DurableHarness, 'subscribe'>;
   readonly sessionStream?: Pick<SessionEventStream, 'subscribeAll' | 'subscribeAllDeltas'> &
     Partial<Pick<SessionEventStream, 'subscribeAllEntityChanges'>>;
+  readonly entityStore?: Pick<DurableEntityStore, 'listChanges'>;
   readonly maxFrameBytes?: number;
 }
 
 export interface HibernatableSessionBridge {
-  attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq?: number): Promise<{ readonly nextSeq: number }>;
+  attachSocket(
+    ws: WebSocket,
+    sessionId: SessionId,
+    afterSeq?: number,
+    afterEntitySeq?: number,
+  ): Promise<{ readonly nextSeq: number; readonly nextEntitySeq?: number; readonly entitySyncTruncated?: boolean }>;
   broadcastSessionEvents(sessionId: SessionId, events: readonly SessionEvent[]): number;
   broadcastSessionDelta(delta: SessionDeltaEvent): number;
   broadcastHarnessEvent(event: DurableHarnessEvent): number;
@@ -94,11 +103,17 @@ function parseAttachment(raw: unknown): HibernatableSessionAttachment | undefine
   ) {
     return undefined;
   }
+  const rawLastSentEntitySeq = Reflect.get(raw, 'lastSentEntitySeq');
+  const lastSentEntitySeq =
+    typeof rawLastSentEntitySeq === 'number' && Number.isSafeInteger(rawLastSentEntitySeq) && rawLastSentEntitySeq >= -1
+      ? rawLastSentEntitySeq
+      : undefined;
   const presence = parsePresence(Reflect.get(raw, 'presence'));
   return {
     v: 1,
     sessionId: sessionId as SessionId,
     lastSentSeq,
+    ...(lastSentEntitySeq !== undefined ? { lastSentEntitySeq } : {}),
     ...(presence !== undefined ? { presence } : {}),
   };
 }
@@ -139,6 +154,7 @@ export function createHibernatableSessionBridge(
   }
 
   const inFlightBuffers = new Map<WebSocket, SessionEvent[]>();
+  const inFlightEntityBuffers = new Map<WebSocket, DurableEntityChange[]>();
   const replayQueues = new Map<WebSocket, Promise<unknown>>();
 
   const enqueueReplay = <T>(ws: WebSocket, run: () => Promise<T>): Promise<T> => {
@@ -169,13 +185,21 @@ export function createHibernatableSessionBridge(
     ws: WebSocket,
     sessionId: SessionId,
     afterSeq: number,
-  ): Promise<{ readonly nextSeq: number }> => {
+    afterEntitySeq?: number,
+  ): Promise<{ readonly nextSeq: number; readonly nextEntitySeq?: number; readonly entitySyncTruncated?: boolean }> => {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
       throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
+    }
+    if (afterEntitySeq !== undefined && (!Number.isSafeInteger(afterEntitySeq) || afterEntitySeq < 0)) {
+      throw new RangeError(`afterEntitySeq must be a non-negative safe integer, got ${String(afterEntitySeq)}`);
     }
     const ownsBuffer = !inFlightBuffers.has(ws);
     if (ownsBuffer) {
       inFlightBuffers.set(ws, []);
+    }
+    const ownsEntityBuffer = !inFlightEntityBuffers.has(ws);
+    if (ownsEntityBuffer) {
+      inFlightEntityBuffers.set(ws, []);
     }
     try {
       const events = await readPersistedEvents(sessionId, afterSeq);
@@ -202,21 +226,105 @@ export function createHibernatableSessionBridge(
           lastSentSeq = event.seq;
         }
       }
+
       const existingAttachment = parseAttachment(ws.deserializeAttachment());
+      let lastSentEntitySeq = existingAttachment?.lastSentEntitySeq;
+      let nextEntitySeq: number | undefined;
+      let entitySyncTruncated: boolean | undefined;
+
+      if (afterEntitySeq !== undefined && options.entityStore !== undefined) {
+        let cursor = afterEntitySeq;
+        let lastReplayedEntitySeq = afterEntitySeq - 1;
+        let truncated = false;
+        while (!sendFailed) {
+          const page = options.entityStore.listChanges({
+            scope: 'session',
+            sessionId,
+            afterEntitySeq: cursor,
+            limit: 500,
+          });
+          if (page.truncated) {
+            truncated = true;
+          }
+          for (const ch of page.changes) {
+            if (ch.entitySeq < cursor) continue;
+            if (
+              !trySendJson(ws, {
+                type: 'entity/update',
+                entitySeq: ch.entitySeq,
+                sessionId,
+                entityType: ch.entityType,
+                entityId: ch.entityId,
+                op: ch.op,
+                rev: ch.rev,
+                ...(ch.value !== undefined ? { value: ch.value } : {}),
+              })
+            ) {
+              sendFailed = true;
+              break;
+            }
+            if (ch.entitySeq > lastReplayedEntitySeq) {
+              lastReplayedEntitySeq = ch.entitySeq;
+            }
+          }
+          cursor = page.nextEntitySeq;
+          if (!page.hasMore || sendFailed) break;
+        }
+        const bufferedEntities = inFlightEntityBuffers.get(ws);
+        if (!sendFailed && bufferedEntities !== undefined) {
+          for (const ch of bufferedEntities) {
+            if (ch.entitySeq <= lastReplayedEntitySeq) continue;
+            if (
+              !trySendJson(ws, {
+                type: 'entity/update',
+                entitySeq: ch.entitySeq,
+                sessionId,
+                entityType: ch.entityType,
+                entityId: ch.entityId,
+                op: ch.op,
+                rev: ch.rev,
+                ...(ch.value !== undefined ? { value: ch.value } : {}),
+              })
+            ) {
+              sendFailed = true;
+              break;
+            }
+            lastReplayedEntitySeq = ch.entitySeq;
+          }
+        }
+        lastSentEntitySeq = lastReplayedEntitySeq;
+        nextEntitySeq = Math.max(cursor, lastReplayedEntitySeq + 1);
+        entitySyncTruncated = truncated;
+      }
+
       ws.serializeAttachment({
         v: 1,
         sessionId,
         lastSentSeq,
+        ...(lastSentEntitySeq !== undefined ? { lastSentEntitySeq } : {}),
         ...(existingAttachment?.presence !== undefined ? { presence: existingAttachment.presence } : {}),
       } satisfies HibernatableSessionAttachment);
       const nextSeq = lastSentSeq + 1;
       if (!sendFailed) {
-        trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
+        trySendJson(ws, {
+          type: 'session/caught_up',
+          sessionId,
+          nextSeq,
+          ...(nextEntitySeq !== undefined ? { nextEntitySeq } : {}),
+          ...(entitySyncTruncated !== undefined ? { entitySyncTruncated } : {}),
+        });
       }
-      return { nextSeq };
+      return {
+        nextSeq,
+        ...(nextEntitySeq !== undefined ? { nextEntitySeq } : {}),
+        ...(entitySyncTruncated !== undefined ? { entitySyncTruncated } : {}),
+      };
     } finally {
       if (ownsBuffer) {
         inFlightBuffers.delete(ws);
+      }
+      if (ownsEntityBuffer) {
+        inFlightEntityBuffers.delete(ws);
       }
     }
   };
@@ -354,6 +462,7 @@ export function createHibernatableSessionBridge(
         if (change.sessionId === undefined) return;
         const frame: DurableWsServerFrame = {
           type: 'entity/update',
+          entitySeq: change.entitySeq,
           sessionId: change.sessionId,
           entityType: change.entityType,
           entityId: change.entityId,
@@ -363,9 +472,24 @@ export function createHibernatableSessionBridge(
         };
         const payload = JSON.stringify(frame);
         for (const ws of options.state.getWebSockets(sessionTag(change.sessionId))) {
+          const pendingEntityBuffer = inFlightEntityBuffers.get(ws);
+          if (pendingEntityBuffer !== undefined) {
+            pendingEntityBuffer.push(change);
+            continue;
+          }
           if (inFlightBuffers.has(ws)) continue;
+          const att = parseAttachment(ws.deserializeAttachment());
+          if (att?.lastSentEntitySeq !== undefined && change.entitySeq <= att.lastSentEntitySeq) {
+            continue;
+          }
           try {
             ws.send(payload);
+            if (att !== undefined) {
+              ws.serializeAttachment({
+                ...att,
+                lastSentEntitySeq: change.entitySeq,
+              } satisfies HibernatableSessionAttachment);
+            }
           } catch {
             // Ignore closed sockets during broadcast.
           }
@@ -374,16 +498,30 @@ export function createHibernatableSessionBridge(
     : undefined;
 
   return {
-    attachSocket(ws: WebSocket, sessionId: SessionId, afterSeq = 0): Promise<{ readonly nextSeq: number }> {
+    attachSocket(
+      ws: WebSocket,
+      sessionId: SessionId,
+      afterSeq = 0,
+      afterEntitySeq?: number,
+    ): Promise<{ readonly nextSeq: number; readonly nextEntitySeq?: number; readonly entitySyncTruncated?: boolean }> {
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
         throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
       }
+      if (afterEntitySeq !== undefined && (!Number.isSafeInteger(afterEntitySeq) || afterEntitySeq < 0)) {
+        throw new RangeError(`afterEntitySeq must be a non-negative safe integer, got ${String(afterEntitySeq)}`);
+      }
       return enqueueReplay(ws, async () => {
         inFlightBuffers.set(ws, []);
+        inFlightEntityBuffers.set(ws, []);
         try {
           options.state.acceptWebSocket(ws, [sessionTag(sessionId)]);
-          ws.serializeAttachment({ v: 1, sessionId, lastSentSeq: afterSeq - 1 } satisfies HibernatableSessionAttachment);
-          return await replayToSocket(ws, sessionId, afterSeq);
+          ws.serializeAttachment({
+            v: 1,
+            sessionId,
+            lastSentSeq: afterSeq - 1,
+            ...(afterEntitySeq !== undefined ? { lastSentEntitySeq: afterEntitySeq - 1 } : {}),
+          } satisfies HibernatableSessionAttachment);
+          return await replayToSocket(ws, sessionId, afterSeq, afterEntitySeq);
         } catch (error) {
           try {
             ws.close(1011, 'attach_failed');
@@ -393,6 +531,7 @@ export function createHibernatableSessionBridge(
           throw error;
         } finally {
           inFlightBuffers.delete(ws);
+          inFlightEntityBuffers.delete(ws);
         }
       });
     },
@@ -442,8 +581,9 @@ export function createHibernatableSessionBridge(
       }
 
       const afterSeq = parsed.frame.afterSeq;
+      const afterEntitySeq = parsed.frame.afterEntitySeq;
       try {
-        await enqueueReplay(ws, () => replayToSocket(ws, attachment.sessionId, afterSeq));
+        await enqueueReplay(ws, () => replayToSocket(ws, attachment.sessionId, afterSeq, afterEntitySeq));
       } catch (error) {
         trySendJson(ws, {
           type: 'error',
