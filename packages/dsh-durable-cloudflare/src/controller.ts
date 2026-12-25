@@ -38,10 +38,14 @@ export function createDshDurableObjectController(
   options: DshDurableObjectControllerOptions,
 ): DshDurableObjectController {
   let bootPromise: Promise<BootedState> | undefined;
+  let hibernatingPromise: Promise<void> | undefined;
 
   const boot = (): Promise<BootedState> => {
     if (!bootPromise) {
       const pending: Promise<BootedState> = (async () => {
+        if (hibernatingPromise !== undefined) {
+          await hibernatingPromise;
+        }
         const runtime = await createDshDurableObjectRuntime(options);
         const handler = createDshDurableObjectFetchHandler({
           runtime,
@@ -92,11 +96,27 @@ export function createDshDurableObjectController(
     },
 
     async hibernate(hibernateOptions?: { readonly keepWakeup?: boolean }): Promise<void> {
+      if (hibernatingPromise !== undefined) {
+        await hibernatingPromise;
+      }
       if (!bootPromise) return;
       const current = bootPromise;
       bootPromise = undefined;
-      const { runtime } = await current;
-      await runtime.hibernate(hibernateOptions);
+      const teardown = (async () => {
+        let booted: BootedState | undefined;
+        try {
+          booted = await current;
+        } catch {
+          return;
+        }
+        await booted.runtime.hibernate(hibernateOptions);
+      })().finally(() => {
+        if (hibernatingPromise === teardown) {
+          hibernatingPromise = undefined;
+        }
+      });
+      hibernatingPromise = teardown;
+      await teardown;
     },
   };
 }

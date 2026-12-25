@@ -1,7 +1,10 @@
 import type { WebSocket as CfWebSocket } from '@cloudflare/workers-types';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
+  ToolApprovalError,
   parseSafeJson,
+  type DurablePolicyRuntime,
+  type DurableToolApprovalLedger,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import {
@@ -14,7 +17,10 @@ import type { DshDurableObjectRuntime } from './do-harness.ts';
 type SessionId = Parameters<SessionEventStream['publish']>[0];
 
 export interface DshDurableObjectFetchHandlerOptions {
-  readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'>;
+  readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'> & {
+    readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
+    readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+  };
   readonly maxBodyBytes?: number;
   readonly createWebSocketPair?: () => { readonly client: CfWebSocket; readonly server: CfWebSocket };
   readonly createUpgradeResponse?: (client: CfWebSocket) => Response;
@@ -166,7 +172,23 @@ export function createDshDurableObjectFetchHandler(
     options.createUpgradeResponse ??
     ((client: CfWebSocket) => new Response(null, Object.assign({ status: 101 }, { webSocket: client })));
 
-  const { sessionPersistence, durableHarness, websocketBridge } = options.runtime;
+  const { sessionPersistence, durableHarness, websocketBridge, approvals, policy } = options.runtime;
+
+  const mapApprovalError = (error: ToolApprovalError): Response => {
+    switch (error.reason) {
+      case 'unknown-approval':
+        return jsonResponse(404, { error: error.reason });
+      case 'token-mismatch':
+        return jsonResponse(403, { error: error.reason });
+      case 'invalid-transition':
+      case 'already-consumed':
+      case 'not-redeemable':
+        return jsonResponse(409, { error: error.reason });
+      case 'invalid-request':
+      case 'ledger-at-capacity':
+        return jsonResponse(400, { error: error.reason });
+    }
+  };
 
   return async (request: Request): Promise<Response> => {
     let url: URL;
@@ -358,6 +380,86 @@ export function createDshDurableObjectFetchHandler(
           }
           throw error;
         }
+      }
+    }
+
+    if (segments.length === 2 && segments[0] === 'approvals' && segments[1] === 'pending') {
+      if (method !== 'GET') return jsonResponse(405, { error: 'method_not_allowed' });
+      if (approvals === undefined) return jsonResponse(501, { error: 'approvals_unavailable' });
+      const pending = approvals.listPending().map(grant => ({
+        id: grant.id,
+        request: grant.request,
+        status: grant.status,
+        createdAt: grant.createdAt,
+        expiresAt: grant.expiresAt,
+      }));
+      return jsonResponse(200, { pending });
+    }
+
+    if (segments.length === 3 && segments[0] === 'approvals' && (segments[2] === 'decide' || segments[2] === 'cancel')) {
+      if (method !== 'POST') return jsonResponse(405, { error: 'method_not_allowed' });
+      if (approvals === undefined) return jsonResponse(501, { error: 'approvals_unavailable' });
+      const approvalId = decodeSegment(segments[1]!);
+      if (approvalId === undefined) return jsonResponse(400, { error: 'invalid_approval_id' });
+
+      const body = await readBoundedRequestJson(request, maxBodyBytes);
+      if (!body.ok) return jsonResponse(body.status, { error: body.error });
+      const tokenRaw = Reflect.get(body.value, 'token');
+      if (typeof tokenRaw !== 'string' || tokenRaw.length === 0) {
+        return jsonResponse(400, { error: 'invalid_token' });
+      }
+
+      if (segments[2] === 'decide') {
+        const decisionRaw = Reflect.get(body.value, 'decision');
+        if (decisionRaw !== 'approve' && decisionRaw !== 'deny') {
+          return jsonResponse(400, { error: 'invalid_decision' });
+        }
+        try {
+          const updated = await approvals.decide(approvalId, tokenRaw, decisionRaw);
+          return jsonResponse(200, { id: updated.id, status: updated.status });
+        } catch (error) {
+          if (error instanceof ToolApprovalError) return mapApprovalError(error);
+          throw error;
+        }
+      }
+
+      try {
+        const updated = await approvals.cancel(approvalId, tokenRaw);
+        return jsonResponse(200, { id: updated.id, status: updated.status });
+      } catch (error) {
+        if (error instanceof ToolApprovalError) return mapApprovalError(error);
+        throw error;
+      }
+    }
+
+    if (segments.length === 2 && segments[0] === 'policy' && segments[1] === 'reconcile') {
+      if (method !== 'POST') return jsonResponse(405, { error: 'method_not_allowed' });
+      if (policy === undefined) return jsonResponse(501, { error: 'policy_unavailable' });
+      const body = await readBoundedRequestJson(request, maxBodyBytes);
+      if (!body.ok) return jsonResponse(body.status, { error: body.error });
+
+      const callIdRaw = Reflect.get(body.value, 'callId');
+      const kindRaw = Reflect.get(body.value, 'kind');
+      const operationIdRaw = Reflect.get(body.value, 'operationId');
+      if (
+        typeof callIdRaw !== 'string' ||
+        callIdRaw.length === 0 ||
+        typeof kindRaw !== 'string' ||
+        kindRaw.length === 0 ||
+        typeof operationIdRaw !== 'string' ||
+        operationIdRaw.length === 0
+      ) {
+        return jsonResponse(400, { error: 'invalid_reconcile_payload' });
+      }
+      const contextRaw = Reflect.get(body.value, 'context');
+      try {
+        const result = await policy.reconcileToolCall(callIdRaw, kindRaw, operationIdRaw, contextRaw);
+        return jsonResponse(200, { result });
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Cannot reconcile unknown tool callId:')) {
+          return jsonResponse(404, { error: 'unknown_tool_call' });
+        }
+        throw error;
       }
     }
 

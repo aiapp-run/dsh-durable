@@ -7,6 +7,8 @@ import { createNodeDurableRuntime } from '../src/node-runtime.ts';
 test('createNodeDurableHttpServer serves REST endpoints and live SSE session catch-up', async () => {
   const runtime = await createNodeDurableRuntime();
   const httpServer = createNodeDurableHttpServer({ runtime, maxBodyBytes: 256 });
+  // Closing before listen() is an idempotent no-op.
+  await httpServer.close();
   const { url } = await httpServer.listen(0, '127.0.0.1');
 
   try {
@@ -87,6 +89,40 @@ test('createNodeDurableHttpServer serves REST endpoints and live SSE session cat
     const listBody = (await listRes.json()) as { sessions: Array<{ id: string; formatStatus: string }> };
     assert.equal(listBody.sessions.length, 2);
     assert.equal(listBody.sessions[0]?.formatStatus, 'current');
+
+    // Approvals & policy reconcile over Node HTTP.
+    const grant = await runtime.approvals.issue({ v: 1, tool: 'write_file' });
+    const pendingRes = await fetch(`${url}/approvals/pending`);
+    assert.equal(pendingRes.status, 200);
+    const pendingBody = (await pendingRes.json()) as { pending: Array<Record<string, unknown>> };
+    assert.equal(pendingBody.pending.length, 1);
+    assert.equal('token' in pendingBody.pending[0]!, false);
+
+    const decideRes = await fetch(`${url}/approvals/${grant.id}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: grant.token, decision: 'approve' }),
+    });
+    assert.equal(decideRes.status, 200);
+    assert.deepEqual(await decideRes.json(), { id: grant.id, status: 'approved' });
+
+    runtime.policy.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+    await runtime.policy.toolReplay.prepareExecution('node-http-bill-1', 'charge_credits');
+    runtime.policy.reconcilers.register({
+      kind: 'billing',
+      async reconcile(operationId) {
+        return { ok: true, status: 'completed', receipt: { operationId, settled: true } };
+      },
+    });
+    const recRes = await fetch(`${url}/policy/reconcile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ callId: 'node-http-bill-1', kind: 'billing', operationId: 'op-node-1' }),
+    });
+    assert.equal(recRes.status, 200);
+    assert.deepEqual(await recRes.json(), {
+      result: { ok: true, status: 'completed', receipt: { operationId: 'op-node-1', settled: true } },
+    });
   } finally {
     await httpServer.close();
     await runtime.shutdown();

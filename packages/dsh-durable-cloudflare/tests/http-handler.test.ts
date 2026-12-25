@@ -196,6 +196,83 @@ test('createDshDurableObjectFetchHandler serves health, sessions, fork, recover,
     repaired: true,
   });
 
+  // Approvals endpoints: pending list redacts token, wrong token -> 403, valid token -> 200, double-decide -> 409.
+  const grant1 = await runtime.approvals.issue({ v: 1, tool: 'deploy_worker' });
+  const grant2 = await runtime.approvals.issue({ v: 1, tool: 'delete_kv' });
+  const pendingRes = await call('/approvals/pending');
+  assert.equal(pendingRes.status, 200);
+  const pendingBody = (await pendingRes.json()) as { pending: Array<Record<string, unknown>> };
+  assert.equal(pendingBody.pending.length, 2);
+  assert.equal('token' in pendingBody.pending[0]!, false);
+
+  assert.equal(
+    (
+      await call(`/approvals/${grant1.id}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ token: 'wrong-token', decision: 'approve' }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await call('/approvals/non-existent/decide', {
+        method: 'POST',
+        body: JSON.stringify({ token: 'tok', decision: 'approve' }),
+      })
+    ).status,
+    404,
+  );
+  const decideRes = await call(`/approvals/${grant1.id}/decide`, {
+    method: 'POST',
+    body: JSON.stringify({ token: grant1.token, decision: 'approve' }),
+  });
+  assert.equal(decideRes.status, 200);
+  assert.deepEqual(await decideRes.json(), { id: grant1.id, status: 'approved' });
+  assert.equal(
+    (
+      await call(`/approvals/${grant1.id}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ token: grant1.token, decision: 'deny' }),
+      })
+    ).status,
+    409,
+  );
+
+  const cancelRes = await call(`/approvals/${grant2.id}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ token: grant2.token }),
+  });
+  assert.equal(cancelRes.status, 200);
+  assert.deepEqual(await cancelRes.json(), { id: grant2.id, status: 'cancelled' });
+
+  // Policy reconcile endpoint: 404 on unknown callId, 200 reconciles crashed billing call.
+  runtime.policy.toolReplay.registerToolPolicy('charge_credits', { sideEffect: 'billing' });
+  await runtime.policy.toolReplay.prepareExecution('call-http-bill-1', 'charge_credits');
+  runtime.policy.reconcilers.register({
+    kind: 'billing',
+    async reconcile(operationId) {
+      return { ok: true, status: 'completed', receipt: { operationId, settled: true } };
+    },
+  });
+  assert.equal(
+    (
+      await call('/policy/reconcile', {
+        method: 'POST',
+        body: JSON.stringify({ callId: 'missing-call', kind: 'billing', operationId: 'op-1' }),
+      })
+    ).status,
+    404,
+  );
+  const recRes = await call('/policy/reconcile', {
+    method: 'POST',
+    body: JSON.stringify({ callId: 'call-http-bill-1', kind: 'billing', operationId: 'op-http-1' }),
+  });
+  assert.equal(recRes.status, 200);
+  assert.deepEqual(await recRes.json(), {
+    result: { ok: true, status: 'completed', receipt: { operationId: 'op-http-1', settled: true } },
+  });
+
   await runtime.hibernate();
   sql.close();
 });

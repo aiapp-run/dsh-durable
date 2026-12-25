@@ -118,6 +118,51 @@ test('createDshDurableObjectController supports retryable lazy boot, custom rout
   const rt2 = await controller.getRuntime();
   assert.notEqual(rt1, rt2);
 
+  // Concurrent fetch() during hibernate() waits for hibernation to finish before booting runtime #3.
+  const h = await rt2.sessionPersistence.create({
+    version: 4,
+    id: 'ctrl-race-1' as never,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await h.append([{ type: 'turn/start', seq: 0 as never, time: 1001, data: { turn: 1 } }]);
+
+  let releaseSync!: () => void;
+  const syncPaused = new Promise<void>(resolve => {
+    releaseSync = resolve;
+  });
+  let syncStartedResolve!: () => void;
+  const syncStarted = new Promise<void>(resolve => {
+    syncStartedResolve = resolve;
+  });
+  const origSync = storage.sync;
+  let pauseOnce = true;
+  (storage as { sync: () => Promise<void> }).sync = async () => {
+    if (pauseOnce) {
+      pauseOnce = false;
+      syncStartedResolve();
+      await syncPaused;
+    }
+    return origSync.call(storage);
+  };
+
+  const hibPromise = controller.hibernate();
+  await syncStarted;
+  let rebootResolved = false;
+  const rebootPromise = controller.fetch(new Request('https://do.test/health')).then(res => {
+    rebootResolved = true;
+    return res;
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(rebootResolved, false);
+
+  releaseSync();
+  await hibPromise;
+  const rebootRes = await rebootPromise;
+  assert.equal(rebootRes.status, 200);
+  const rt3 = await controller.getRuntime();
+  assert.notEqual(rt2, rt3);
+
   await controller.hibernate();
   sql.close();
 });

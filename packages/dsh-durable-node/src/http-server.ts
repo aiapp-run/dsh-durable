@@ -2,7 +2,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
+  ToolApprovalError,
   parseSafeJson,
+  type DurablePolicyRuntime,
+  type DurableToolApprovalLedger,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import {
@@ -15,7 +18,10 @@ import type { NodeDurableRuntime } from './node-runtime.ts';
 type SessionId = Parameters<SessionEventStream['publish']>[0];
 
 export interface NodeDurableHttpServerOptions {
-  readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'>;
+  readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'> & {
+    readonly approvals?: Pick<DurableToolApprovalLedger, 'listPending' | 'decide' | 'cancel'>;
+    readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
+  };
   readonly maxBodyBytes?: number;
 }
 
@@ -152,8 +158,28 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
     throw new RangeError(`maxBodyBytes must be a positive safe integer, got ${String(maxBodyBytes)}`);
   }
 
-  const { sessionPersistence, durableHarness } = options.runtime;
+  const { sessionPersistence, durableHarness, approvals, policy } = options.runtime;
   const activeSse = new Set<{ readonly controller: AbortController; readonly res: ServerResponse }>();
+
+  const sendApprovalError = (res: ServerResponse, error: ToolApprovalError): void => {
+    switch (error.reason) {
+      case 'unknown-approval':
+        sendJson(res, 404, { error: error.reason });
+        return;
+      case 'token-mismatch':
+        sendJson(res, 403, { error: error.reason });
+        return;
+      case 'invalid-transition':
+      case 'already-consumed':
+      case 'not-redeemable':
+        sendJson(res, 409, { error: error.reason });
+        return;
+      case 'invalid-request':
+      case 'ledger-at-capacity':
+        sendJson(res, 400, { error: error.reason });
+        return;
+    }
+  };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let url: URL;
@@ -433,6 +459,123 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       }
     }
 
+    if (segments.length === 2 && segments[0] === 'approvals' && segments[1] === 'pending') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { error: 'method_not_allowed' });
+        return;
+      }
+      if (approvals === undefined) {
+        sendJson(res, 501, { error: 'approvals_unavailable' });
+        return;
+      }
+      const pending = approvals.listPending().map(grant => ({
+        id: grant.id,
+        request: grant.request,
+        status: grant.status,
+        createdAt: grant.createdAt,
+        expiresAt: grant.expiresAt,
+      }));
+      sendJson(res, 200, { pending });
+      return;
+    }
+
+    if (segments.length === 3 && segments[0] === 'approvals' && (segments[2] === 'decide' || segments[2] === 'cancel')) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' });
+        return;
+      }
+      if (approvals === undefined) {
+        sendJson(res, 501, { error: 'approvals_unavailable' });
+        return;
+      }
+      const approvalId = decodeSegment(segments[1]!);
+      if (approvalId === undefined) {
+        sendJson(res, 400, { error: 'invalid_approval_id' });
+        return;
+      }
+      const body = await readBoundedIncomingJson(req, maxBodyBytes);
+      if (!body.ok) {
+        sendJson(res, body.status, { error: body.error });
+        return;
+      }
+      const tokenRaw = Reflect.get(body.value, 'token');
+      if (typeof tokenRaw !== 'string' || tokenRaw.length === 0) {
+        sendJson(res, 400, { error: 'invalid_token' });
+        return;
+      }
+      if (segments[2] === 'decide') {
+        const decisionRaw = Reflect.get(body.value, 'decision');
+        if (decisionRaw !== 'approve' && decisionRaw !== 'deny') {
+          sendJson(res, 400, { error: 'invalid_decision' });
+          return;
+        }
+        try {
+          const updated = await approvals.decide(approvalId, tokenRaw, decisionRaw);
+          sendJson(res, 200, { id: updated.id, status: updated.status });
+        } catch (error) {
+          if (error instanceof ToolApprovalError) {
+            sendApprovalError(res, error);
+            return;
+          }
+          throw error;
+        }
+        return;
+      }
+      try {
+        const updated = await approvals.cancel(approvalId, tokenRaw);
+        sendJson(res, 200, { id: updated.id, status: updated.status });
+      } catch (error) {
+        if (error instanceof ToolApprovalError) {
+          sendApprovalError(res, error);
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
+
+    if (segments.length === 2 && segments[0] === 'policy' && segments[1] === 'reconcile') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'method_not_allowed' });
+        return;
+      }
+      if (policy === undefined) {
+        sendJson(res, 501, { error: 'policy_unavailable' });
+        return;
+      }
+      const body = await readBoundedIncomingJson(req, maxBodyBytes);
+      if (!body.ok) {
+        sendJson(res, body.status, { error: body.error });
+        return;
+      }
+      const callIdRaw = Reflect.get(body.value, 'callId');
+      const kindRaw = Reflect.get(body.value, 'kind');
+      const operationIdRaw = Reflect.get(body.value, 'operationId');
+      if (
+        typeof callIdRaw !== 'string' ||
+        callIdRaw.length === 0 ||
+        typeof kindRaw !== 'string' ||
+        kindRaw.length === 0 ||
+        typeof operationIdRaw !== 'string' ||
+        operationIdRaw.length === 0
+      ) {
+        sendJson(res, 400, { error: 'invalid_reconcile_payload' });
+        return;
+      }
+      const contextRaw = Reflect.get(body.value, 'context');
+      try {
+        const result = await policy.reconcileToolCall(callIdRaw, kindRaw, operationIdRaw, contextRaw);
+        sendJson(res, 200, { result });
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Cannot reconcile unknown tool callId:')) {
+          sendJson(res, 404, { error: 'unknown_tool_call' });
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
+
     sendJson(res, 404, { error: 'not_found' });
   };
 
@@ -472,11 +615,15 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         }
       }
       activeSse.clear();
+      if (!server.listening) {
+        return Promise.resolve();
+      }
       return new Promise<void>((resolve, reject) => {
         server.close(err => {
           if (err) reject(err);
           else resolve();
         });
+        server.closeIdleConnections?.();
       });
     },
   };
