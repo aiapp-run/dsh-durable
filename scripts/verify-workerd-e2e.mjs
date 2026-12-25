@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { get as httpGet } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -61,9 +62,11 @@ try {
     workerSrc,
     `
 import { DurableObject } from 'cloudflare:workers';
-import { createDshDurableObjectController } from ${JSON.stringify(cloudflareDist)};
+import { createDshDurableObjectController, createDshDurableWorkerRouter } from ${JSON.stringify(cloudflareDist)};
 
 const TEST_TOKEN = 'workerd-test-token';
+const TENANT_A_TOKEN = 'tenant-a-token';
+const TENANT_B_TOKEN = 'tenant-b-token';
 
 export class TestDurableObject extends DurableObject {
   private readonly controller: ReturnType<typeof createDshDurableObjectController>;
@@ -79,6 +82,12 @@ export class TestDurableObject extends DurableObject {
         const qsToken = url.searchParams.get('token');
         if (header === 'Bearer ' + TEST_TOKEN || qsToken === TEST_TOKEN) {
           return { ok: true };
+        }
+        if (header === 'Bearer ' + TENANT_A_TOKEN || qsToken === TENANT_A_TOKEN) {
+          return { ok: true, tenantId: 'tenant-a' };
+        }
+        if (header === 'Bearer ' + TENANT_B_TOKEN || qsToken === TENANT_B_TOKEN) {
+          return { ok: true, tenantId: 'tenant-b' };
         }
         return { ok: false, status: 401, error: 'unauthorized' };
       },
@@ -189,6 +198,12 @@ export class TestDurableObject extends DurableObject {
       onCustomFetch: async (request, runtime) => {
         const url = new URL(request.url);
         const auth = request.headers.get('authorization');
+        if (
+          url.pathname.endsWith('/_test/instance-id') &&
+          (auth === 'Bearer ' + TENANT_A_TOKEN || auth === 'Bearer ' + TENANT_B_TOKEN)
+        ) {
+          return Response.json({ instanceId: ctx.id.toString() });
+        }
         if (auth !== 'Bearer ' + TEST_TOKEN) return undefined;
         if (url.pathname === '/_test/get-approval-token') {
           const pending = runtime.approvals.listPending();
@@ -218,6 +233,9 @@ export class TestDurableObject extends DurableObject {
           await this.controller.hibernate();
           return Response.json({ hibernated: true });
         }
+        if (url.pathname.endsWith('/_test/instance-id')) {
+          return Response.json({ instanceId: ctx.id.toString() });
+        }
         return undefined;
       },
     });
@@ -242,6 +260,28 @@ export class TestDurableObject extends DurableObject {
 
 export default {
   fetch(request: Request, env: { DO: DurableObjectNamespace }) {
+    const url = new URL(request.url);
+    if (url.pathname === '/routed' || url.pathname.startsWith('/routed/')) {
+      const strippedUrl = new URL(request.url);
+      strippedUrl.pathname = url.pathname.slice('/routed'.length) || '/';
+      const strippedReq = new Request(strippedUrl.toString(), request);
+      const router = createDshDurableWorkerRouter({
+        namespace: env.DO as never,
+        authorize(req) {
+          const u = new URL(req.url);
+          const h = req.headers.get('authorization');
+          const qt = u.searchParams.get('token');
+          if (h === 'Bearer ' + TENANT_A_TOKEN || qt === TENANT_A_TOKEN) {
+            return { ok: true, tenantId: 'tenant-a' };
+          }
+          if (h === 'Bearer ' + TENANT_B_TOKEN || qt === TENANT_B_TOKEN) {
+            return { ok: true, tenantId: 'tenant-b' };
+          }
+          return { ok: false, status: 401, error: 'unauthorized' };
+        },
+      });
+      return router(strippedReq);
+    }
     const id = env.DO.idFromName('singleton');
     return env.DO.get(id).fetch(request);
   },
@@ -720,7 +760,89 @@ const mainWorker :Workerd.Worker = (
   );
   sdkWs.close();
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect).');
+  // 16. Worker DO sharding router (/routed) + cross-tenant 403 isolation + DELETE cascade + path traversal 400.
+  const tenantAClient = createDurableControlPlaneClient({
+    baseUrl: `${baseUrl}/routed`,
+    headers: { authorization: 'Bearer tenant-a-token' },
+  });
+  const tenantBClient = createDurableControlPlaneClient({
+    baseUrl: `${baseUrl}/routed`,
+    headers: { authorization: 'Bearer tenant-b-token' },
+  });
+
+  await tenantAClient.createSession({ id: 'tenant-a:s1', createdAt: 3600 });
+  await tenantBClient.createSession({ id: 'tenant-b:s2', createdAt: 3601 });
+
+  const instA = await (
+    await fetch(`${baseUrl}/routed/sessions/tenant-a:s1/_test/instance-id`, {
+      headers: { authorization: 'Bearer tenant-a-token' },
+    })
+  ).json();
+  const instB = await (
+    await fetch(`${baseUrl}/routed/sessions/tenant-b:s2/_test/instance-id`, {
+      headers: { authorization: 'Bearer tenant-b-token' },
+    })
+  ).json();
+  assert.notEqual(instA.instanceId, instB.instanceId, 'distinct sessions must shard to distinct DO instances');
+
+  // Cross-tenant 403 on HTTP, WS upgrade, and DELETE
+  assert.equal(
+    (await fetch(`${baseUrl}/routed/sessions/tenant-a:s1`, { headers: { authorization: 'Bearer tenant-b-token' } })).status,
+    403,
+  );
+  const wsCrossTenantStatus = await new Promise((resolve, reject) => {
+    const req = httpGet(
+      `${baseUrl}/routed/sessions/tenant-a:s1/ws`,
+      {
+        headers: {
+          authorization: 'Bearer tenant-b-token',
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+        },
+      },
+      res => {
+        res.resume();
+        resolve(res.statusCode);
+      },
+    );
+    req.on('error', reject);
+  });
+  assert.equal(wsCrossTenantStatus, 403);
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/routed/sessions/tenant-a:s1`, {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tenant-b-token' },
+      })
+    ).status,
+    403,
+  );
+
+  // Path traversal rejected fail-closed with 400
+  for (const badSeg of ['%2e%2e', 'a%2fb', 'a%00b']) {
+    const badRes = await fetch(`${baseUrl}/routed/sessions/${badSeg}`, {
+      headers: { authorization: 'Bearer tenant-a-token' },
+    });
+    assert.equal(badRes.status, 400);
+  }
+
+  // Trigger retrying turn under tenant-a:s1, then cascade DELETE -> 200, second DELETE -> 404
+  const routedRetry = await tenantAClient.submitTurn('tenant-a:s1', {
+    requestId: 'req-routed-del-1',
+    prompt: 'sdk-retry-stop-in-workerd',
+  });
+  assert.equal(routedRetry.outcome.status, 'retrying');
+  const delFirst = await tenantAClient.deleteSession('tenant-a:s1');
+  assert.deepEqual(delFirst, { deleted: true, sessionId: 'tenant-a:s1' });
+  const delSecondStatus = (
+    await fetch(`${baseUrl}/routed/sessions/tenant-a:s1`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer tenant-a-token' },
+    })
+  ).status;
+  assert.equal(delSecondStatus, 404);
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + Cancel-Retry + MaxChars-Compact + Browser-SDK + Multi-Session Introspect + DO Sharding/Delete/Tenant-403).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

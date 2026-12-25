@@ -47,6 +47,7 @@ export interface DurableTaskScheduler {
   cancelTask(taskId: string): Promise<boolean>;
   processDueTasks(): Promise<readonly DurableScheduledTask[]>;
   pruneHistory(): Promise<number>;
+  purgeSession(sessionId: SessionId): Promise<number>;
   getTask(taskId: string): DurableScheduledTask | undefined;
   listPending(sessionId?: SessionId): readonly DurableScheduledTask[];
   listTasks(sessionId?: SessionId): readonly DurableScheduledTask[];
@@ -437,6 +438,26 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
       return exclusive(async () => {
         const kv = assertOpen();
         return pruneHistoryLocked(kv);
+      });
+    },
+
+    purgeSession(sessionId: SessionId): Promise<number> {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        const toDelete: string[] = [];
+        for (const task of tasks.values()) {
+          if (task.sessionId === sessionId) {
+            toDelete.push(task.id);
+          }
+        }
+        for (const taskId of toDelete) {
+          await kv.deleteRecord(TASKS_TABLE, taskId);
+          tasks.delete(taskId);
+        }
+        if (toDelete.length > 0) {
+          await syncHostAlarm();
+        }
+        return toDelete.length;
       });
     },
 

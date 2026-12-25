@@ -85,6 +85,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
 
   for (const mod of [controlPlanePkg, distControlPlane]) {
     assert.equal(typeof mod.dispatchControlPlaneRequest, 'function');
+    assert.equal(typeof mod.isSessionAuthorized, 'function');
   }
 
   for (const mod of [cloudflarePkg, distCloudflare]) {
@@ -93,6 +94,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
     assert.equal(typeof mod.createHibernatableSessionBridge, 'function');
     assert.equal(typeof mod.createDshDurableObjectFetchHandler, 'function');
     assert.equal(typeof mod.createDshDurableObjectController, 'function');
+    assert.equal(typeof mod.createDshDurableWorkerRouter, 'function');
   }
 
   for (const mod of [browserPkg, distBrowser]) {

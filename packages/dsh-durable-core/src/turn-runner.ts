@@ -278,6 +278,7 @@ export interface DurableTurnRunner {
   listQueue(sessionId: SessionId): readonly DurableQueuedInput[];
   scheduleResume(sessionId: SessionId, delayMs?: number): () => void;
   pruneHistory(): Promise<number>;
+  purgeSession(sessionId: SessionId): Promise<void>;
   getTurnState(sessionId: SessionId): DurableTurnState | undefined;
   close(): Promise<void>;
 }
@@ -805,6 +806,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
   const records = new Map<SessionId, StoredTurnRecord>();
   const queuedBySession = new Map<SessionId, DurableQueuedInput[]>();
   const activeSessions = new Set<SessionId>();
+  const purgingSessions = new Set<SessionId>();
+  const activeSettlements = new Map<SessionId, Promise<void>>();
   const activeCancels = new Map<
     SessionId,
     {
@@ -1601,6 +1604,13 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         throw new TurnAlreadyActiveError(input.sessionId);
       }
       activeSessions.add(input.sessionId);
+      let resolveSettlement!: () => void;
+      activeSettlements.set(
+        input.sessionId,
+        new Promise<void>(resolve => {
+          resolveSettlement = resolve;
+        }),
+      );
 
       const abortHandle = createChainedAbortController(input.signal);
       let cancelledByUser = false;
@@ -1704,6 +1714,8 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         abortHandle.dispose();
         await handle?.close().catch(() => undefined);
         activeSessions.delete(input.sessionId);
+        activeSettlements.delete(input.sessionId);
+        resolveSettlement();
       }
   };
 
@@ -1725,6 +1737,13 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         throw new TurnAlreadyActiveError(sessionId);
       }
       activeSessions.add(sessionId);
+      let resolveSettlement!: () => void;
+      activeSettlements.set(
+        sessionId,
+        new Promise<void>(resolve => {
+          resolveSettlement = resolve;
+        }),
+      );
 
       const abortHandle = createChainedAbortController(resumeOptions?.signal);
       let cancelledByUser = false;
@@ -1919,12 +1938,14 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         abortHandle.dispose();
         await handle?.close().catch(() => undefined);
         activeSessions.delete(sessionId);
+        activeSettlements.delete(sessionId);
+        resolveSettlement();
       }
   };
 
   const drainFollowUps = async (sessionId: SessionId, initialOutcome: DurableTurnRunOutcome): Promise<DurableTurnRunOutcome> => {
     let outcome = initialOutcome;
-    while (outcome.status === 'completed') {
+    while (outcome.status === 'completed' && !purgingSessions.has(sessionId)) {
       const nextFollowUps = await popQueueItems(sessionId, 'follow_up', 1);
       const next = nextFollowUps[0];
       if (next === undefined) break;
@@ -2111,6 +2132,53 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
     async pruneHistory(): Promise<number> {
       const kv = assertOpen();
       return pruneHistoryLocked(kv);
+    },
+
+    async purgeSession(sessionId: SessionId): Promise<void> {
+      const kv = assertOpen();
+      purgingSessions.add(sessionId);
+      try {
+        const active = activeCancels.get(sessionId);
+        const settlement = activeSettlements.get(sessionId);
+        if (active !== undefined) {
+          active.cancel('session_deleted');
+        }
+        if (settlement !== undefined) {
+          await settlement.catch(() => undefined);
+        }
+        const stored = records.get(sessionId);
+        if (stored !== undefined) {
+          if (
+            stored.status === 'awaiting_approval' &&
+            stored.pendingApproval !== undefined &&
+            stored.pendingApprovalToken !== undefined
+          ) {
+            await options.approvals.cancel(stored.pendingApproval.approvalId, stored.pendingApprovalToken).catch(() => undefined);
+          }
+          if (
+            (stored.status === 'sleeping' || stored.status === 'waiting_for_event') &&
+            stored.pendingSuspension !== undefined
+          ) {
+            await options.scheduler?.cancelTask(stored.pendingSuspension.taskId).catch(() => undefined);
+          }
+          if (stored.status === 'retrying' && stored.pendingRetryTaskId !== undefined) {
+            await options.scheduler?.cancelTask(stored.pendingRetryTaskId).catch(() => undefined);
+          }
+          await kv.deleteRecord(TURNS_TABLE, sessionId);
+          records.delete(sessionId);
+        }
+        await exclusiveQueue(async () => {
+          const list = queuedBySession.get(sessionId);
+          if (list !== undefined) {
+            for (const item of list) {
+              await kv.deleteRecord(QUEUE_TABLE, item.id);
+            }
+            queuedBySession.delete(sessionId);
+          }
+        });
+      } finally {
+        purgingSessions.delete(sessionId);
+      }
     },
 
     getTurnState(sessionId: SessionId): DurableTurnState | undefined {

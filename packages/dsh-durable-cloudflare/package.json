@@ -32,6 +32,10 @@
     "./controller": {
       "types": "./dist/controller.d.ts",
       "default": "./dist/controller.js"
+    },
+    "./worker-router": {
+      "types": "./dist/worker-router.d.ts",
+      "default": "./dist/worker-router.js"
     }
   },
   "dependencies": {

@@ -362,6 +362,31 @@ export class DurableSessionPersistence extends SessionPersistence {
       .toArray();
     return rows.map(row => toSnapshot(this.instanceId, row));
   }
+
+  /**
+   * Delete a session header and all of its stored events atomically.
+   * Throws {@link SessionAlreadyOwnedError} if a write handle is currently open.
+   */
+  async deleteSession(id: SessionId): Promise<boolean> {
+    if (this.writeOwners.has(id)) {
+      throw new SessionAlreadyOwnedError(id);
+    }
+    const existed = this.storage.transactionSync(() => {
+      const row = this.storage.sql
+        .exec<{ id: string }>('SELECT id FROM dsh_durable_sessions WHERE id = ?', id)
+        .toArray()[0];
+      if (row === undefined) {
+        return false;
+      }
+      this.storage.sql.exec('DELETE FROM dsh_durable_session_events WHERE session_id = ?', id);
+      this.storage.sql.exec('DELETE FROM dsh_durable_sessions WHERE id = ?', id);
+      return true;
+    });
+    if (existed) {
+      await this.storage.sync();
+    }
+    return existed;
+  }
 }
 
 class DurableSessionHandle implements SessionHandle {

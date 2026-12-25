@@ -5,9 +5,11 @@ import {
   compactSession,
   decodeRouteSegment,
   dispatchControlPlaneRequest,
+  isSessionAuthorized,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
   type ControlPlaneAuthResult,
+  type ControlPlaneAuthScope,
   type ControlPlaneBodyResult,
   type DurableObserver,
   type DurablePolicyRuntime,
@@ -24,18 +26,26 @@ type SessionId = Parameters<SessionEventStream['publish']>[0];
 export interface NodeDurableHttpServerOptions {
   readonly runtime: Pick<NodeDurableRuntime, 'sessionPersistence' | 'durableHarness'> & {
     readonly approvals?: {
+      get?: DurableToolApprovalLedger['get'];
       listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
       decide: DurableToolApprovalLedger['decide'];
       cancel: DurableToolApprovalLedger['cancel'];
+      purgeSession?: DurableToolApprovalLedger['purgeSession'];
     };
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
-    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
-    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
+      purgeSession?: DurableTaskScheduler['purgeSession'];
+    };
+    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
+      purgeSession?: DurableSubagentCoordinator['purgeSession'];
+    };
     readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
       'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
-    >;
+    > & {
+      purgeSession?: DurableTurnRunner['purgeSession'];
+    };
   };
   readonly maxBodyBytes?: number;
   readonly authorize?: (req: IncomingMessage, url: URL) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
@@ -166,6 +176,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       return;
     }
 
+    let authScope: ControlPlaneAuthScope | undefined;
     if (options.authorize !== undefined) {
       let authDecision: ControlPlaneAuthResult;
       try {
@@ -178,6 +189,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         sendJson(res, authDecision.status ?? 403, { error: authDecision.error ?? 'unauthorized' });
         return;
       }
+      authScope = authDecision;
     }
 
     const segments = url.pathname.split('/').filter(Boolean);
@@ -191,6 +203,10 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
       const rawSessionId = decodeRouteSegment(segments[1]!);
       if (rawSessionId === undefined) {
         sendJson(res, 400, { error: 'invalid_session_id' });
+        return;
+      }
+      if (!isSessionAuthorized(authScope, rawSessionId)) {
+        sendJson(res, 403, { error: 'forbidden' });
         return;
       }
       const afterSeq = parseNonNegativeSafeIntParam(url.searchParams.get('afterSeq'), 0);
@@ -312,6 +328,7 @@ export function createNodeDurableHttpServer(options: NodeDurableHttpServerOption
         method,
         pathname: url.pathname,
         query,
+        ...(authScope !== undefined ? { auth: authScope } : {}),
         readJsonBody: () => readBoundedIncomingJson(req, maxBodyBytes),
       },
     );

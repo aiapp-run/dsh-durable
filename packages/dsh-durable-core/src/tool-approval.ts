@@ -312,6 +312,7 @@ export interface DurableToolApprovalLedger {
   redeem(id: string, token: string): Promise<DurableToolApprovalGrant>;
   get(id: string): DurableToolApprovalGrant | undefined;
   listPending(sessionId?: string): readonly DurableToolApprovalGrant[];
+  purgeSession(sessionId: string): Promise<number>;
   wait(id: string, token: string): Promise<ToolApprovalOutcome>;
   close(): Promise<void>;
 }
@@ -551,6 +552,24 @@ export function createDurableToolApprovalLedger(
         }
       }
       return pending;
+    },
+
+    purgeSession(sessionId: string): Promise<number> {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        const toDelete: string[] = [];
+        for (const entry of entries.values()) {
+          if (entry.request.sessionId === sessionId) {
+            toDelete.push(entry.id);
+          }
+        }
+        for (const id of toDelete) {
+          notifyWaiters(id, { status: 'cancelled' });
+          await kv.deleteRecord(APPROVALS_TABLE, id);
+          entries.delete(id);
+        }
+        return toDelete.length;
+      });
     },
 
     wait(id: string, token: string) {

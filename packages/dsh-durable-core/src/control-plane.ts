@@ -13,9 +13,54 @@ import type { DurableSubagentCoordinator } from './subagent.ts';
 import { ToolApprovalError, type DurableToolApprovalLedger } from './tool-approval.ts';
 import { NoResumableTurnError, TurnAlreadyActiveError, type DurableTurnRunner } from './turn-runner.ts';
 
+export interface ControlPlaneAuthScope {
+  readonly tenantId?: string;
+  readonly allowedSessionIds?: ReadonlySet<string> | readonly string[];
+  readonly canAccessSession?: (sessionId: string) => boolean;
+}
+
 export type ControlPlaneAuthResult =
-  | { readonly ok: true }
+  | ({ readonly ok: true } & ControlPlaneAuthScope)
   | { readonly ok: false; readonly status?: number; readonly error?: string };
+
+export function hasAuthScope(scope: ControlPlaneAuthScope | undefined): boolean {
+  if (scope === undefined) return false;
+  return (
+    scope.tenantId !== undefined ||
+    scope.allowedSessionIds !== undefined ||
+    scope.canAccessSession !== undefined
+  );
+}
+
+export function isSessionAuthorized(scope: ControlPlaneAuthScope | undefined, sessionId: string): boolean {
+  if (!hasAuthScope(scope) || scope === undefined) return true;
+  if (scope.tenantId !== undefined) {
+    if (scope.tenantId.length === 0 || !sessionId.startsWith(`${scope.tenantId}:`)) {
+      return false;
+    }
+  }
+  if (scope.allowedSessionIds !== undefined) {
+    const allowed =
+      scope.allowedSessionIds instanceof Set
+        ? scope.allowedSessionIds.has(sessionId)
+        : Array.isArray(scope.allowedSessionIds)
+          ? scope.allowedSessionIds.includes(sessionId)
+          : false;
+    if (!allowed) {
+      return false;
+    }
+  }
+  if (scope.canAccessSession !== undefined) {
+    try {
+      if (!scope.canAccessSession(sessionId)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 export type ControlPlaneBodyResult =
   | { readonly ok: true; readonly value: Record<string, unknown> }
@@ -25,6 +70,7 @@ export interface ControlPlaneRequest {
   readonly method: string;
   readonly pathname: string;
   readonly query: Readonly<Record<string, string | undefined>>;
+  readonly auth?: ControlPlaneAuthScope;
   readonly readJsonBody: () => Promise<ControlPlaneBodyResult>;
 }
 
@@ -34,20 +80,30 @@ export interface ControlPlaneJsonResponse {
 }
 
 export interface ControlPlaneDeps {
-  readonly sessionPersistence: SessionPersistence;
+  readonly sessionPersistence: SessionPersistence & {
+    deleteSession?(id: SessionId): Promise<boolean>;
+  };
   readonly durableHarness: Pick<DurableHarness, 'forkSession' | 'recoverSession'>;
   readonly approvals?: {
+    get?: DurableToolApprovalLedger['get'];
     listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
     decide: DurableToolApprovalLedger['decide'];
     cancel: DurableToolApprovalLedger['cancel'];
+    purgeSession?: DurableToolApprovalLedger['purgeSession'];
   };
   readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
   readonly turns?: Pick<
     DurableTurnRunner,
     'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
-  >;
-  readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
-  readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+  > & {
+    purgeSession?: DurableTurnRunner['purgeSession'];
+  };
+  readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
+    purgeSession?: DurableTaskScheduler['purgeSession'];
+  };
+  readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
+    purgeSession?: DurableSubagentCoordinator['purgeSession'];
+  };
   readonly compact?: (input: {
     readonly sessionId: SessionId;
     readonly summary: string;
@@ -113,7 +169,10 @@ export async function dispatchControlPlaneRequest(
 
   if (segments.length === 1 && segments[0] === 'sessions') {
     if (method === 'GET') {
-      const sessions = await sessionPersistence.list();
+      const allSessions = await sessionPersistence.list();
+      const sessions = hasAuthScope(req.auth)
+        ? allSessions.filter(s => isSessionAuthorized(req.auth, s.header.id))
+        : allSessions;
       return { status: 200, body: { sessions } };
     }
     if (method === 'POST') {
@@ -122,6 +181,9 @@ export async function dispatchControlPlaneRequest(
       const idRaw = Reflect.get(body.value, 'id');
       if (typeof idRaw !== 'string' || idRaw.length === 0) {
         return { status: 400, body: { error: 'invalid_session_id' } };
+      }
+      if (!isSessionAuthorized(req.auth, idRaw)) {
+        return { status: 403, body: { error: 'forbidden' } };
       }
       const createdAtRaw = Reflect.get(body.value, 'createdAt');
       if (
@@ -168,9 +230,37 @@ export async function dispatchControlPlaneRequest(
     if (rawSessionId === undefined) {
       return { status: 400, body: { error: 'invalid_session_id' } };
     }
+    if (!isSessionAuthorized(req.auth, rawSessionId)) {
+      return { status: 403, body: { error: 'forbidden' } };
+    }
     const sessionId = rawSessionId as SessionId;
 
     if (segments.length === 2) {
+      if (method === 'DELETE') {
+        const snapshot = await sessionPersistence.stat(sessionId);
+        if (snapshot === undefined) {
+          return { status: 404, body: { error: 'session_not_found' } };
+        }
+        if (sessionPersistence.deleteSession === undefined) {
+          return { status: 501, body: { error: 'delete_session_unavailable' } };
+        }
+        await turns?.purgeSession?.(sessionId);
+        await scheduler?.purgeSession?.(sessionId);
+        await subagents?.purgeSession?.(sessionId);
+        await approvals?.purgeSession?.(sessionId);
+        try {
+          const deleted = await sessionPersistence.deleteSession(sessionId);
+          if (!deleted) {
+            return { status: 404, body: { error: 'session_not_found' } };
+          }
+          return { status: 200, body: { deleted: true, sessionId } };
+        } catch (error) {
+          if (error instanceof SessionAlreadyOwnedError) {
+            return { status: 409, body: { error: 'session_busy' } };
+          }
+          throw error;
+        }
+      }
       if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
       const afterSeq = parseNonNegativeSafeIntParam(req.query['afterSeq'], 0);
       if (afterSeq === undefined) {
@@ -201,6 +291,9 @@ export async function dispatchControlPlaneRequest(
       const newSessionIdRaw = Reflect.get(body.value, 'newSessionId');
       if (typeof newSessionIdRaw !== 'string' || newSessionIdRaw.length === 0) {
         return { status: 400, body: { error: 'invalid_new_session_id' } };
+      }
+      if (!isSessionAuthorized(req.auth, newSessionIdRaw)) {
+        return { status: 403, body: { error: 'forbidden' } };
       }
       const atSeqRaw = Reflect.get(body.value, 'atSeq');
       if (atSeqRaw !== undefined && (typeof atSeqRaw !== 'number' || !Number.isSafeInteger(atSeqRaw) || atSeqRaw < 0)) {
@@ -547,6 +640,9 @@ export async function dispatchControlPlaneRequest(
         if (childSessionIdRaw !== undefined && (typeof childSessionIdRaw !== 'string' || childSessionIdRaw.length === 0)) {
           return { status: 400, body: { error: 'invalid_child_session_id' } };
         }
+        if (childSessionIdRaw !== undefined && !isSessionAuthorized(req.auth, childSessionIdRaw)) {
+          return { status: 403, body: { error: 'forbidden' } };
+        }
         if (atSeqRaw !== undefined && (typeof atSeqRaw !== 'number' || !Number.isSafeInteger(atSeqRaw) || atSeqRaw < 0)) {
           return { status: 400, body: { error: 'invalid_at_seq' } };
         }
@@ -604,6 +700,16 @@ export async function dispatchControlPlaneRequest(
     if (subagents === undefined) return { status: 501, body: { error: 'subagents_unavailable' } };
     const subagentId = decodeRouteSegment(segments[1]!);
     if (subagentId === undefined) return { status: 400, body: { error: 'invalid_subagent_id' } };
+    if (hasAuthScope(req.auth)) {
+      const existing = subagents.get(subagentId);
+      if (
+        existing === undefined ||
+        !isSessionAuthorized(req.auth, existing.parentSessionId) ||
+        !isSessionAuthorized(req.auth, existing.childSessionId)
+      ) {
+        return { status: 403, body: { error: 'forbidden' } };
+      }
+    }
     const body = await req.readJsonBody();
     if (!body.ok) return { status: body.status, body: { error: body.error } };
     try {
@@ -630,7 +736,13 @@ export async function dispatchControlPlaneRequest(
   if (segments.length === 2 && segments[0] === 'approvals' && segments[1] === 'pending') {
     if (method !== 'GET') return { status: 405, body: { error: 'method_not_allowed' } };
     if (approvals === undefined) return { status: 501, body: { error: 'approvals_unavailable' } };
-    const pending = approvals.listPending().map(grant => ({
+    const allPending = approvals.listPending();
+    const scopedPending = hasAuthScope(req.auth)
+      ? allPending.filter(
+          grant => grant.request.sessionId !== undefined && isSessionAuthorized(req.auth, grant.request.sessionId),
+        )
+      : allPending;
+    const pending = scopedPending.map(grant => ({
       id: grant.id,
       request: grant.request,
       status: grant.status,
@@ -645,6 +757,16 @@ export async function dispatchControlPlaneRequest(
     if (approvals === undefined) return { status: 501, body: { error: 'approvals_unavailable' } };
     const approvalId = decodeRouteSegment(segments[1]!);
     if (approvalId === undefined) return { status: 400, body: { error: 'invalid_approval_id' } };
+    if (hasAuthScope(req.auth)) {
+      const grant = approvals.get?.(approvalId);
+      if (
+        grant === undefined ||
+        grant.request.sessionId === undefined ||
+        !isSessionAuthorized(req.auth, grant.request.sessionId)
+      ) {
+        return { status: 403, body: { error: 'forbidden' } };
+      }
+    }
 
     const body = await req.readJsonBody();
     if (!body.ok) return { status: body.status, body: { error: body.error } };

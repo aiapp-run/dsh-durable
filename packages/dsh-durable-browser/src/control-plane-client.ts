@@ -72,6 +72,10 @@ export interface DurableControlPlaneClient {
     query?: { readonly afterSeq?: number; readonly limit?: number },
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly snapshot: unknown; readonly events: readonly unknown[] }>;
+  deleteSession(
+    sessionId: string,
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly deleted: boolean; readonly sessionId: string }>;
   forkSession(
     sessionId: string,
     input: { readonly newSessionId: string; readonly atSeq?: number; readonly origin?: 'subagent' | 'side' | 'rewind' },
@@ -286,6 +290,9 @@ export function createDurableControlPlaneClient(
       if (query?.limit !== undefined) params.set('limit', String(query.limit));
       const qs = params.toString();
       return requestJson('GET', `/sessions/${enc(sessionId)}${qs.length > 0 ? `?${qs}` : ''}`, undefined, callOptions);
+    },
+    deleteSession(sessionId, callOptions) {
+      return requestJson('DELETE', `/sessions/${enc(sessionId)}`, undefined, callOptions);
     },
     forkSession(sessionId, input, callOptions) {
       return requestJson('POST', `/sessions/${enc(sessionId)}/fork`, input, callOptions);

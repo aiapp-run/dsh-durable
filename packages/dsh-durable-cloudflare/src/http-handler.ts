@@ -4,9 +4,11 @@ import {
   compactSession,
   decodeRouteSegment,
   dispatchControlPlaneRequest,
+  isSessionAuthorized,
   parseNonNegativeSafeIntParam,
   parseSafeJson,
   type ControlPlaneAuthResult,
+  type ControlPlaneAuthScope,
   type ControlPlaneBodyResult,
   type DurableObserver,
   type DurablePolicyRuntime,
@@ -23,18 +25,26 @@ type SessionId = Parameters<SessionEventStream['publish']>[0];
 export interface DshDurableObjectFetchHandlerOptions {
   readonly runtime: Pick<DshDurableObjectRuntime, 'sessionPersistence' | 'durableHarness' | 'websocketBridge'> & {
     readonly approvals?: {
+      get?: DurableToolApprovalLedger['get'];
       listPending(sessionId?: string): ReturnType<DurableToolApprovalLedger['listPending']>;
       decide: DurableToolApprovalLedger['decide'];
       cancel: DurableToolApprovalLedger['cancel'];
+      purgeSession?: DurableToolApprovalLedger['purgeSession'];
     };
     readonly policy?: Pick<DurablePolicyRuntime, 'reconcileToolCall'>;
-    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'>;
-    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'>;
+    readonly scheduler?: Pick<DurableTaskScheduler, 'signalEvent' | 'listPending' | 'listTasks'> & {
+      purgeSession?: DurableTaskScheduler['purgeSession'];
+    };
+    readonly subagents?: Pick<DurableSubagentCoordinator, 'spawn' | 'complete' | 'fail' | 'cancel' | 'get' | 'listByParent'> & {
+      purgeSession?: DurableSubagentCoordinator['purgeSession'];
+    };
     readonly observer?: DurableObserver;
     readonly turnRunner?: Pick<
       DurableTurnRunner,
       'submitTurn' | 'resumeTurn' | 'cancelTurn' | 'enqueueInput' | 'listQueue' | 'getTurnState'
-    >;
+    > & {
+      purgeSession?: DurableTurnRunner['purgeSession'];
+    };
   };
   readonly maxBodyBytes?: number;
   readonly authorize?: (request: Request) => Promise<ControlPlaneAuthResult> | ControlPlaneAuthResult;
@@ -170,6 +180,7 @@ export function createDshDurableObjectFetchHandler(
   const { sessionPersistence, durableHarness, websocketBridge, approvals, policy, scheduler, subagents, observer, turnRunner } = options.runtime;
 
   return async (request: Request): Promise<Response> => {
+    let authScope: ControlPlaneAuthScope | undefined;
     if (options.authorize !== undefined) {
       let authDecision: ControlPlaneAuthResult;
       try {
@@ -180,6 +191,7 @@ export function createDshDurableObjectFetchHandler(
       if (!authDecision.ok) {
         return jsonResponse(authDecision.status ?? 403, { error: authDecision.error ?? 'unauthorized' });
       }
+      authScope = authDecision;
     }
     let url: URL;
     try {
@@ -194,6 +206,9 @@ export function createDshDurableObjectFetchHandler(
       if (method !== 'GET') return jsonResponse(405, { error: 'method_not_allowed' });
       const rawSessionId = decodeRouteSegment(segments[1]!);
       if (rawSessionId === undefined) return jsonResponse(400, { error: 'invalid_session_id' });
+      if (!isSessionAuthorized(authScope, rawSessionId)) {
+        return jsonResponse(403, { error: 'forbidden' });
+      }
       const upgrade = request.headers.get('upgrade');
       if (upgrade === null || upgrade.trim().toLowerCase() !== 'websocket') {
         return jsonResponse(426, { error: 'upgrade_required' });
@@ -252,6 +267,7 @@ export function createDshDurableObjectFetchHandler(
         method,
         pathname: url.pathname,
         query,
+        ...(authScope !== undefined ? { auth: authScope } : {}),
         readJsonBody: () => readBoundedRequestJson(request, maxBodyBytes),
       },
     );

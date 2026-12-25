@@ -67,6 +67,7 @@ export interface DurableSubagentCoordinator {
   fail(subagentId: string, error: string): Promise<DurableSubagentRecord>;
   cancel(subagentId: string, reason?: string): Promise<DurableSubagentRecord>;
   pruneHistory(): Promise<number>;
+  purgeSession(sessionId: SessionIdType): Promise<number>;
   get(subagentId: string): DurableSubagentRecord | undefined;
   listByParent(parentSessionId: SessionIdType): readonly DurableSubagentRecord[];
   listAll(): readonly DurableSubagentRecord[];
@@ -483,6 +484,23 @@ export function createDurableSubagentCoordinator(
       const out = [...records.values()];
       out.sort((a, b) => a.createdAt - b.createdAt);
       return out;
+    },
+
+    purgeSession(sessionId: SessionIdType): Promise<number> {
+      return exclusive(async () => {
+        const kv = assertOpen();
+        const toDelete: string[] = [];
+        for (const record of records.values()) {
+          if (record.parentSessionId === sessionId || record.childSessionId === sessionId) {
+            toDelete.push(record.id);
+          }
+        }
+        for (const id of toDelete) {
+          await kv.deleteRecord(SUBAGENTS_TABLE, id);
+          records.delete(id);
+        }
+        return toDelete.length;
+      });
     },
 
     close(): Promise<void> {
