@@ -24,6 +24,10 @@
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"
     },
+    "./ws-protocol": {
+      "types": "./dist/ws-protocol.d.ts",
+      "default": "./dist/ws-protocol.js"
+    },
     "./cloudflare": {
       "types": "./dist/cloudflare.d.ts",
       "default": "./dist/cloudflare.js"

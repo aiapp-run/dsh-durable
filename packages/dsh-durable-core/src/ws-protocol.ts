@@ -1,0 +1,219 @@
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
+import type { DurableHarnessEvent } from './harness.ts';
+import { FORBIDDEN_PROTOTYPE_KEYS, parseSafeJson } from './payload-scan.ts';
+
+export const DEFAULT_WS_MAX_FRAME_BYTES = 65_536;
+
+export type DurableWsErrorCode = 'FRAME_TOO_LARGE' | 'INVALID_FRAME' | 'RESUME_FAILED';
+
+export type DurableWsClientFrame =
+  | { readonly type: 'ping' }
+  | { readonly type: 'session/resume'; readonly afterSeq: number };
+
+export type DurableWsServerFrame =
+  | { readonly type: 'pong' }
+  | { readonly type: 'session/event'; readonly sessionId: SessionId; readonly event: SessionEvent }
+  | { readonly type: 'session/caught_up'; readonly sessionId: SessionId; readonly nextSeq: number }
+  | { readonly type: 'harness/event'; readonly event: DurableHarnessEvent }
+  | { readonly type: 'error'; readonly code: DurableWsErrorCode; readonly message: string };
+
+export type WsFrameParseResult<T> =
+  | { readonly ok: true; readonly frame: T }
+  | { readonly ok: false; readonly code: 'FRAME_TOO_LARGE' | 'INVALID_FRAME'; readonly message: string };
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+const utf8Encoder = new TextEncoder();
+
+const VALID_ERROR_CODES = new Set<string>(['FRAME_TOO_LARGE', 'INVALID_FRAME', 'RESUME_FAILED']);
+const VALID_HARNESS_EVENT_KINDS = new Set<string>([
+  'request_admitted',
+  'request_completed',
+  'request_failed',
+  'session_forked',
+  'session_recovered',
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+export function decodeWsFrameText(
+  message: string | ArrayBuffer,
+  maxFrameBytes: number = DEFAULT_WS_MAX_FRAME_BYTES,
+): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly code: 'FRAME_TOO_LARGE' | 'INVALID_FRAME'; readonly message: string } {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
+    throw new RangeError(`maxFrameBytes must be a positive safe integer, got ${String(maxFrameBytes)}`);
+  }
+  if (typeof message === 'string') {
+    if (utf8Encoder.encode(message).byteLength > maxFrameBytes) {
+      return {
+        ok: false,
+        code: 'FRAME_TOO_LARGE',
+        message: `WebSocket frame exceeds ${String(maxFrameBytes)} bytes`,
+      };
+    }
+    return { ok: true, text: message };
+  }
+  if (message.byteLength > maxFrameBytes) {
+    return {
+      ok: false,
+      code: 'FRAME_TOO_LARGE',
+      message: `WebSocket frame exceeds ${String(maxFrameBytes)} bytes`,
+    };
+  }
+  try {
+    return { ok: true, text: utf8Decoder.decode(message) };
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_FRAME',
+      message: 'WebSocket binary frame must be valid UTF-8 JSON',
+    };
+  }
+}
+
+function parseJsonRecordFrame(
+  message: string | ArrayBuffer,
+  maxFrameBytes: number,
+):
+  | { readonly ok: true; readonly record: Record<string, unknown> }
+  | { readonly ok: false; readonly code: 'FRAME_TOO_LARGE' | 'INVALID_FRAME'; readonly message: string } {
+  const decoded = decodeWsFrameText(message, maxFrameBytes);
+  if (!decoded.ok) return decoded;
+  let parsed: unknown;
+  try {
+    parsed = parseSafeJson(decoded.text);
+  } catch {
+    return { ok: false, code: 'INVALID_FRAME', message: 'WebSocket frame must be valid JSON' };
+  }
+  if (!isPlainRecord(parsed)) {
+    return { ok: false, code: 'INVALID_FRAME', message: 'WebSocket frame must be a JSON object' };
+  }
+  return { ok: true, record: parsed };
+}
+
+export function parseClientWsFrame(
+  message: string | ArrayBuffer,
+  maxFrameBytes: number = DEFAULT_WS_MAX_FRAME_BYTES,
+): WsFrameParseResult<DurableWsClientFrame> {
+  const json = parseJsonRecordFrame(message, maxFrameBytes);
+  if (!json.ok) return json;
+  const type = Reflect.get(json.record, 'type');
+  if (type === 'ping') {
+    return { ok: true, frame: { type: 'ping' } };
+  }
+  if (type === 'session/resume') {
+    const afterSeq = Reflect.get(json.record, 'afterSeq');
+    if (typeof afterSeq !== 'number' || !Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+      return {
+        ok: false,
+        code: 'INVALID_FRAME',
+        message: 'session/resume requires a non-negative safe integer afterSeq',
+      };
+    }
+    return { ok: true, frame: { type: 'session/resume', afterSeq } };
+  }
+  return { ok: false, code: 'INVALID_FRAME', message: 'Unknown client WebSocket frame type' };
+}
+
+export function parseServerWsFrame(
+  message: string | ArrayBuffer,
+  maxFrameBytes: number = DEFAULT_WS_MAX_FRAME_BYTES,
+): WsFrameParseResult<DurableWsServerFrame> {
+  const json = parseJsonRecordFrame(message, maxFrameBytes);
+  if (!json.ok) return json;
+  const type = Reflect.get(json.record, 'type');
+
+  if (type === 'pong') {
+    return { ok: true, frame: { type: 'pong' } };
+  }
+
+  if (type === 'session/event') {
+    const sessionId = Reflect.get(json.record, 'sessionId');
+    const event = Reflect.get(json.record, 'event');
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || !isPlainRecord(event)) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid session/event frame' };
+    }
+    const seq = Reflect.get(event, 'seq');
+    const eventType = Reflect.get(event, 'type');
+    if (
+      typeof seq !== 'number' ||
+      !Number.isSafeInteger(seq) ||
+      seq < 0 ||
+      typeof eventType !== 'string' ||
+      eventType.length === 0
+    ) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid event payload in session/event frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'session/event',
+        sessionId: sessionId as SessionId,
+        event: event as SessionEvent,
+      },
+    };
+  }
+
+  if (type === 'session/caught_up') {
+    const sessionId = Reflect.get(json.record, 'sessionId');
+    const nextSeq = Reflect.get(json.record, 'nextSeq');
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId.length === 0 ||
+      typeof nextSeq !== 'number' ||
+      !Number.isSafeInteger(nextSeq) ||
+      nextSeq < 0
+    ) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid session/caught_up frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'session/caught_up',
+        sessionId: sessionId as SessionId,
+        nextSeq,
+      },
+    };
+  }
+
+  if (type === 'harness/event') {
+    const event = Reflect.get(json.record, 'event');
+    if (!isPlainRecord(event)) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid harness/event frame' };
+    }
+    const kind = Reflect.get(event, 'kind');
+    if (typeof kind !== 'string' || !VALID_HARNESS_EVENT_KINDS.has(kind)) {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Unknown harness/event kind' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'harness/event',
+        event: event as DurableHarnessEvent,
+      },
+    };
+  }
+
+  if (type === 'error') {
+    const code = Reflect.get(json.record, 'code');
+    const errMessage = Reflect.get(json.record, 'message');
+    if (typeof code !== 'string' || !VALID_ERROR_CODES.has(code) || typeof errMessage !== 'string') {
+      return { ok: false, code: 'INVALID_FRAME', message: 'Invalid error frame' };
+    }
+    return {
+      ok: true,
+      frame: {
+        type: 'error',
+        code: code as DurableWsErrorCode,
+        message: errMessage,
+      },
+    };
+  }
+
+  return { ok: false, code: 'INVALID_FRAME', message: 'Unknown server WebSocket frame type' };
+}

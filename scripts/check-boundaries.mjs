@@ -24,7 +24,7 @@ const GENERAL_FORBIDDEN_PATTERNS = [
   { re: /\.(?:text|json)\s*\(\s*\)/, label: 'unbounded .text() / .json() (use bounded helper)', allowFile: 'payload-scan.ts' },
 ];
 
-const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts', 'session-stream.ts'];
+const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts', 'session-stream.ts', 'ws-protocol.ts'];
 
 const UMBRELLA_FORBIDDEN_IMPORTS = [
   { re: /['"]@aiapp-dsh\/dsh-durable-(?:cloudflare|browser|node)['"]/, label: 'runtime-specific @aiapp-dsh/dsh-durable-* import in core umbrella entrypoint' },

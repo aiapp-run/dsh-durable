@@ -56,6 +56,10 @@
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"
     },
+    "./ws-protocol": {
+      "types": "./dist/ws-protocol.d.ts",
+      "default": "./dist/ws-protocol.js"
+    },
     "./reliability-host": {
       "types": "./dist/reliability-host.d.ts",
       "default": "./dist/reliability-host.js"

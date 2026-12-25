@@ -1,9 +1,11 @@
 import type { DurableObjectState, WebSocket } from '@cloudflare/workers-types';
 import {
+  DEFAULT_WS_MAX_FRAME_BYTES,
   FORBIDDEN_PROTOTYPE_KEYS,
-  parseSafeJson,
+  parseClientWsFrame,
   type DurableHarness,
   type DurableHarnessEvent,
+  type DurableWsServerFrame,
   type SessionEventStream,
 } from '@aiapp-dsh/dsh-durable-core';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
@@ -32,10 +34,6 @@ export interface HibernatableSessionBridge {
   handleWebSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void>;
   dispose(): void;
 }
-
-const DEFAULT_MAX_FRAME_BYTES = 65_536;
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
-const utf8Encoder = new TextEncoder();
 
 function sessionTag(sessionId: SessionId): string {
   return `session:${sessionId}`;
@@ -71,7 +69,7 @@ function parseAttachment(raw: unknown): HibernatableSessionAttachment | undefine
   };
 }
 
-function trySendJson(ws: WebSocket, payload: unknown): boolean {
+function trySendJson(ws: WebSocket, payload: DurableWsServerFrame): boolean {
   try {
     ws.send(JSON.stringify(payload));
     return true;
@@ -101,7 +99,7 @@ function targetSessionIdsForHarnessEvent(event: DurableHarnessEvent): readonly S
 export function createHibernatableSessionBridge(
   options: HibernatableSessionBridgeOptions,
 ): HibernatableSessionBridge {
-  const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
+  const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_WS_MAX_FRAME_BYTES;
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
     throw new RangeError(`maxFrameBytes must be a positive safe integer, got ${String(maxFrameBytes)}`);
   }
@@ -133,9 +131,11 @@ export function createHibernatableSessionBridge(
     try {
       const events = await readPersistedEvents(sessionId, afterSeq);
       let lastSentSeq = afterSeq - 1;
+      let sendFailed = false;
       for (const event of events) {
         if (event.seq < afterSeq) continue;
         if (!trySendJson(ws, { type: 'session/event', sessionId, event })) {
+          sendFailed = true;
           break;
         }
         if (event.seq > lastSentSeq) {
@@ -143,10 +143,11 @@ export function createHibernatableSessionBridge(
         }
       }
       const buffered = inFlightBuffers.get(ws);
-      if (buffered !== undefined) {
+      if (!sendFailed && buffered !== undefined) {
         for (const event of buffered) {
           if (event.seq <= lastSentSeq) continue;
           if (!trySendJson(ws, { type: 'session/event', sessionId, event })) {
+            sendFailed = true;
             break;
           }
           lastSentSeq = event.seq;
@@ -154,7 +155,9 @@ export function createHibernatableSessionBridge(
       }
       ws.serializeAttachment({ v: 1, sessionId, lastSentSeq } satisfies HibernatableSessionAttachment);
       const nextSeq = lastSentSeq + 1;
-      trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
+      if (!sendFailed) {
+        trySendJson(ws, { type: 'session/caught_up', sessionId, nextSeq });
+      }
       return { nextSeq };
     } finally {
       if (ownsBuffer) {
@@ -255,102 +258,36 @@ export function createHibernatableSessionBridge(
     broadcastHarnessEvent,
 
     async handleWebSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-      let text: string;
-      if (typeof message === 'string') {
-        if (utf8Encoder.encode(message).byteLength > maxFrameBytes) {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'FRAME_TOO_LARGE',
-            message: `WebSocket frame exceeds ${String(maxFrameBytes)} bytes`,
-          });
-          return;
-        }
-        text = message;
-      } else {
-        if (message.byteLength > maxFrameBytes) {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'FRAME_TOO_LARGE',
-            message: `WebSocket frame exceeds ${String(maxFrameBytes)} bytes`,
-          });
-          return;
-        }
-        try {
-          text = utf8Decoder.decode(message);
-        } catch {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'INVALID_FRAME',
-            message: 'WebSocket binary frame must be valid UTF-8 JSON',
-          });
-          return;
-        }
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = parseSafeJson(text);
-      } catch {
-        trySendJson(ws, {
-          type: 'error',
-          code: 'INVALID_FRAME',
-          message: 'WebSocket frame must be valid JSON',
-        });
+      const parsed = parseClientWsFrame(message, maxFrameBytes);
+      if (!parsed.ok) {
+        trySendJson(ws, { type: 'error', code: parsed.code, message: parsed.message });
         return;
       }
 
-      if (!isPlainRecord(parsed)) {
-        trySendJson(ws, {
-          type: 'error',
-          code: 'INVALID_FRAME',
-          message: 'WebSocket frame must be a JSON object',
-        });
-        return;
-      }
-
-      const type = Reflect.get(parsed, 'type');
-      if (type === 'ping') {
+      if (parsed.frame.type === 'ping') {
         trySendJson(ws, { type: 'pong' });
         return;
       }
 
-      if (type === 'session/resume') {
-        const afterSeq = Reflect.get(parsed, 'afterSeq');
-        if (typeof afterSeq !== 'number' || !Number.isSafeInteger(afterSeq) || afterSeq < 0) {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'INVALID_FRAME',
-            message: 'session/resume requires a non-negative safe integer afterSeq',
-          });
-          return;
-        }
-        const rawAttachment: unknown = ws.deserializeAttachment();
-        const attachment = parseAttachment(rawAttachment);
-        if (attachment === undefined) {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'INVALID_FRAME',
-            message: 'WebSocket has no valid attached session',
-          });
-          return;
-        }
-        try {
-          await replayToSocket(ws, attachment.sessionId, afterSeq);
-        } catch (error) {
-          trySendJson(ws, {
-            type: 'error',
-            code: 'RESUME_FAILED',
-            message: error instanceof Error ? error.message : 'Failed to resume session',
-          });
-        }
+      const rawAttachment: unknown = ws.deserializeAttachment();
+      const attachment = parseAttachment(rawAttachment);
+      if (attachment === undefined) {
+        trySendJson(ws, {
+          type: 'error',
+          code: 'INVALID_FRAME',
+          message: 'WebSocket has no valid attached session',
+        });
         return;
       }
-
-      trySendJson(ws, {
-        type: 'error',
-        code: 'INVALID_FRAME',
-        message: 'Unknown WebSocket frame type',
-      });
+      try {
+        await replayToSocket(ws, attachment.sessionId, parsed.frame.afterSeq);
+      } catch (error) {
+        trySendJson(ws, {
+          type: 'error',
+          code: 'RESUME_FAILED',
+          message: error instanceof Error ? error.message : 'Failed to resume session',
+        });
+      }
     },
 
     dispose(): void {

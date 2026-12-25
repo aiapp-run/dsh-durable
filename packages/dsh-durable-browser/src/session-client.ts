@@ -1,0 +1,302 @@
+import {
+  DEFAULT_WS_MAX_FRAME_BYTES,
+  parseServerWsFrame,
+  type DurableHarnessEvent,
+  type DurableWsClientFrame,
+  type DurableWsErrorCode,
+  type DurableWsServerFrame,
+} from '@aiapp-dsh/dsh-durable-core';
+
+type SessionEventFrame = Extract<DurableWsServerFrame, { readonly type: 'session/event' }>;
+type SessionId = SessionEventFrame['sessionId'];
+type SessionEvent = SessionEventFrame['event'];
+
+export type DurableSessionClientState = 'connecting' | 'connected' | 'reconnecting' | 'closed';
+
+export interface DurableWebSocketLike {
+  readonly readyState?: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void;
+  removeEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void;
+}
+
+export interface DurableSessionClientOptions {
+  readonly url: string;
+  readonly initialAfterSeq?: number;
+  readonly createSocket?: (url: string) => DurableWebSocketLike;
+  readonly maxFrameBytes?: number;
+  readonly reconnect?: boolean;
+  readonly initialReconnectDelayMs?: number;
+  readonly maxReconnectDelayMs?: number;
+  readonly onEvent?: (event: SessionEvent, sessionId: SessionId) => void;
+  readonly onCaughtUp?: (nextSeq: number, sessionId: SessionId) => void;
+  readonly onHarnessEvent?: (event: DurableHarnessEvent) => void;
+  readonly onStateChange?: (state: DurableSessionClientState) => void;
+  readonly onProtocolError?: (code: DurableWsErrorCode, message: string) => void;
+}
+
+export interface DurableSessionClient {
+  readonly state: DurableSessionClientState;
+  readonly nextSeq: number;
+  sendPing(): boolean;
+  requestResume(afterSeq?: number): boolean;
+  close(): void;
+}
+
+function tryUnrefTimer(timer: unknown): void {
+  if (typeof timer === 'object' && timer !== null) {
+    const unref: unknown = Reflect.get(timer, 'unref');
+    if (typeof unref === 'function') {
+      Reflect.apply(unref, timer, []);
+    }
+  }
+}
+
+function extractMessageData(event: unknown): string | ArrayBuffer | undefined {
+  if (typeof event === 'string' || event instanceof ArrayBuffer) {
+    return event;
+  }
+  if (typeof event === 'object' && event !== null) {
+    const data: unknown = Reflect.get(event, 'data');
+    if (typeof data === 'string' || data instanceof ArrayBuffer) {
+      return data;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Create a browser/client WebSocket consumer for {@link HibernatableSessionBridge}
+ * with exponential backoff reconnect, automatic `session/resume` cursor catch-up,
+ * and monotonic `seq` deduplication.
+ */
+export function createDurableSessionClient(options: DurableSessionClientOptions): DurableSessionClient {
+  if (typeof options.url !== 'string' || options.url.trim().length === 0) {
+    throw new TypeError('DurableSessionClient requires a non-empty url');
+  }
+  const initialAfterSeq = options.initialAfterSeq ?? 0;
+  if (!Number.isSafeInteger(initialAfterSeq) || initialAfterSeq < 0) {
+    throw new RangeError(`initialAfterSeq must be a non-negative safe integer, got ${String(initialAfterSeq)}`);
+  }
+  const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_WS_MAX_FRAME_BYTES;
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
+    throw new RangeError(`maxFrameBytes must be a positive safe integer, got ${String(maxFrameBytes)}`);
+  }
+  const reconnectEnabled = options.reconnect ?? true;
+  const initialDelayMs = options.initialReconnectDelayMs ?? 250;
+  const maxDelayMs = options.maxReconnectDelayMs ?? 10_000;
+  if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0) {
+    throw new RangeError(`initialReconnectDelayMs must be a non-negative safe integer`);
+  }
+  if (!Number.isSafeInteger(maxDelayMs) || maxDelayMs < initialDelayMs) {
+    throw new RangeError(`maxReconnectDelayMs must be >= initialReconnectDelayMs`);
+  }
+
+  const createSocket: (url: string) => DurableWebSocketLike =
+    options.createSocket ??
+    ((url: string) => {
+      if (typeof WebSocket === 'undefined') {
+        throw new Error('Global WebSocket is unavailable; pass options.createSocket');
+      }
+      return new WebSocket(url);
+    });
+
+  let state: DurableSessionClientState = 'connecting';
+  let nextSeq = initialAfterSeq;
+  let closed = false;
+  let hasConnectedOnce = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let currentSocket: DurableWebSocketLike | undefined;
+  let detachSocketListeners: (() => void) | undefined;
+
+  const setState = (next: DurableSessionClientState): void => {
+    if (state === next) return;
+    state = next;
+    try {
+      options.onStateChange?.(next);
+    } catch {
+      // Isolate observer faults.
+    }
+  };
+
+  const sendFrame = (frame: DurableWsClientFrame): boolean => {
+    if (closed || state !== 'connected' || currentSocket === undefined) {
+      return false;
+    }
+    try {
+      currentSocket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const clearReconnectTimer = (): void => {
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+  };
+
+  const scheduleReconnect = (): void => {
+    if (closed || !reconnectEnabled) {
+      setState('closed');
+      return;
+    }
+    setState('reconnecting');
+    const delay = Math.min(maxDelayMs, initialDelayMs * 2 ** reconnectAttempt);
+    reconnectAttempt += 1;
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (!closed) {
+        connect();
+      }
+    }, delay);
+    tryUnrefTimer(reconnectTimer);
+  };
+
+  const connect = (): void => {
+    if (closed) return;
+    detachSocketListeners?.();
+    detachSocketListeners = undefined;
+
+    setState(hasConnectedOnce ? 'reconnecting' : 'connecting');
+    const ws = createSocket(options.url);
+    currentSocket = ws;
+
+    const onOpen = (): void => {
+      if (closed || currentSocket !== ws) return;
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
+      reconnectAttempt = 0;
+      setState('connected');
+      if (isReconnect) {
+        sendFrame({ type: 'session/resume', afterSeq: nextSeq });
+      }
+    };
+
+    const onMessage = (rawEvent: unknown): void => {
+      if (closed || currentSocket !== ws) return;
+      const data = extractMessageData(rawEvent);
+      if (data === undefined) return;
+      const parsed = parseServerWsFrame(data, maxFrameBytes);
+      if (!parsed.ok) {
+        try {
+          options.onProtocolError?.(parsed.code, parsed.message);
+        } catch {
+          // Isolate observer faults.
+        }
+        return;
+      }
+
+      switch (parsed.frame.type) {
+        case 'pong':
+          break;
+        case 'session/event': {
+          if (parsed.frame.event.seq < nextSeq) return;
+          nextSeq = parsed.frame.event.seq + 1;
+          try {
+            options.onEvent?.(parsed.frame.event, parsed.frame.sessionId);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+        case 'session/caught_up': {
+          if (parsed.frame.nextSeq > nextSeq) {
+            nextSeq = parsed.frame.nextSeq;
+          }
+          try {
+            options.onCaughtUp?.(parsed.frame.nextSeq, parsed.frame.sessionId);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+        case 'harness/event': {
+          try {
+            options.onHarnessEvent?.(parsed.frame.event);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+        case 'error': {
+          try {
+            options.onProtocolError?.(parsed.frame.code, parsed.frame.message);
+          } catch {
+            // Isolate observer faults.
+          }
+          break;
+        }
+      }
+    };
+
+    const onClose = (): void => {
+      if (currentSocket !== ws) return;
+      detachSocketListeners?.();
+      detachSocketListeners = undefined;
+      currentSocket = undefined;
+      scheduleReconnect();
+    };
+
+    const onError = (): void => {
+      // Browser WebSocket emits close after error; keep state handling on close.
+    };
+
+    ws.addEventListener('open', onOpen);
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('close', onClose);
+    ws.addEventListener('error', onError);
+    detachSocketListeners = () => {
+      ws.removeEventListener('open', onOpen);
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('close', onClose);
+      ws.removeEventListener('error', onError);
+    };
+  };
+
+  connect();
+
+  return {
+    get state() {
+      return state;
+    },
+    get nextSeq() {
+      return nextSeq;
+    },
+    sendPing() {
+      return sendFrame({ type: 'ping' });
+    },
+    requestResume(afterSeq?: number) {
+      const targetSeq = afterSeq ?? nextSeq;
+      if (!Number.isSafeInteger(targetSeq) || targetSeq < 0) {
+        throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(targetSeq)}`);
+      }
+      if (targetSeq > nextSeq) {
+        nextSeq = targetSeq;
+      }
+      return sendFrame({ type: 'session/resume', afterSeq: targetSeq });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      clearReconnectTimer();
+      detachSocketListeners?.();
+      detachSocketListeners = undefined;
+      const ws = currentSocket;
+      currentSocket = undefined;
+      setState('closed');
+      if (ws !== undefined) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    },
+  };
+}

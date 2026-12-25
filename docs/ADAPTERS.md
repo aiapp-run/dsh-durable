@@ -25,3 +25,4 @@ Pair with `DshDurableObjectHarness` (or `createDshDurableObjectRuntime` for full
 
 - `acquireBrowserStorageLock(name)` uses `navigator.locks.request(name, { mode: 'exclusive', ifAvailable: true })` to prevent multi-tab split-brain corruption on OPFS/IndexedDB storage.
 - `createIndexedDbKvHandle({ indexedDB, databaseName, storeName })` implements `DurableKvHandle` over browser IndexedDB with prefix cursor queries and prototype-key guards.
+- `createDurableSessionClient({ url, ... })` connects to `HibernatableSessionBridge`, automatically reconnects with exponential backoff, sends `session/resume` with the latest `nextSeq` cursor, and deduplicates events monotonically.

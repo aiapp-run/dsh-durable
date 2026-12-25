@@ -294,3 +294,59 @@ test('createHibernatableSessionBridge buffers concurrent broadcasts during attac
   await rt.hibernate();
   doSql.close();
 });
+
+test('createHibernatableSessionBridge short-circuits replay and skips caught_up when ws.send throws mid-replay', async () => {
+  const sql = createTestSql();
+  const ctx = new Context();
+  const persistence = new DurableSessionPersistence(ctx, sql);
+  const sid = 'ws-broken-1' as SessionId;
+  const writeHandle = await persistence.create({
+    version: 4,
+    id: sid,
+    createdAt: 1000,
+    isSeeded: false,
+  });
+  await writeHandle.append([
+    { type: 'turn/start', seq: 0 as never, time: 1001, data: { turn: 1 } } as SessionEvent,
+    { type: 'step/start', seq: 1 as never, time: 1002, data: { turn: 1, step: 1 } } as SessionEvent,
+  ]);
+
+  const sent: unknown[] = [];
+  let attachment: unknown = null;
+  let sendCalls = 0;
+  const brokenWs = {
+    send(data: string) {
+      sendCalls += 1;
+      if (sendCalls === 2) {
+        throw new Error('socket closed');
+      }
+      sent.push(JSON.parse(data));
+    },
+    serializeAttachment(value: unknown) {
+      attachment = structuredClone(value);
+    },
+    deserializeAttachment() {
+      return attachment === null ? null : structuredClone(attachment);
+    },
+  } as unknown as WebSocket;
+
+  const bridge = createHibernatableSessionBridge({
+    state: {
+      acceptWebSocket() {},
+      getWebSockets() {
+        return [brokenWs];
+      },
+    },
+    sessionPersistence: persistence,
+  });
+
+  const res = await bridge.attachSocket(brokenWs, sid, 0);
+  assert.equal(res.nextSeq, 1);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(attachment, { v: 1, sessionId: sid, lastSentSeq: 0 });
+
+  bridge.dispose();
+  await writeHandle.close();
+  await ctx.fiber.dispose();
+  sql.close();
+});
