@@ -151,6 +151,12 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   assert.equal(entityStore.get(EphemeralNoteEntity, 'n1', forkId), undefined);
   assert.equal(entityStore.get(GlobalCounterEntity, 'g1')?.value, 1);
 
+  const forkChangesBeforeReFork = entityStore.listChanges({ scope: 'session', sessionId: forkId, afterEntitySeq: 0 }).changes.length;
+  const reForkCopied = await entityStore.forkSessionEntities(sid, forkId);
+  assert.equal(reForkCopied, 0);
+  const forkChangesAfterReFork = entityStore.listChanges({ scope: 'session', sessionId: forkId, afterEntitySeq: 0 }).changes.length;
+  assert.equal(forkChangesAfterReFork, forkChangesBeforeReFork);
+
   // 5. Schema migration v1 -> v2 on read
   sql.sql.exec(
     `INSERT INTO dsh_durable_entities (scope_key, entity_type, entity_id, version, rev, payload_json, created_at, updated_at)

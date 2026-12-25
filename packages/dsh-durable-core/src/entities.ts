@@ -1055,18 +1055,22 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
           const def = registry.get(row.entity_type);
           const policy = def?.forkPolicy ?? 'copy';
           if (policy !== 'copy') continue;
-          storage.sql.exec(
-            `INSERT INTO dsh_durable_entities (scope_key, entity_type, entity_id, version, rev, payload_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-             ON CONFLICT(scope_key, entity_type, entity_id) DO NOTHING`,
-            targetScope,
-            row.entity_type,
-            row.entity_id,
-            row.version,
-            row.payload_json,
-            ts,
-            ts,
-          );
+          const inserted = storage.sql
+            .exec<{ entity_id: string }>(
+              `INSERT INTO dsh_durable_entities (scope_key, entity_type, entity_id, version, rev, payload_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+               ON CONFLICT(scope_key, entity_type, entity_id) DO NOTHING
+               RETURNING entity_id`,
+              targetScope,
+              row.entity_type,
+              row.entity_id,
+              row.version,
+              row.payload_json,
+              ts,
+              ts,
+            )
+            .toArray();
+          if (inserted.length === 0) continue;
           const entitySeq = allocateEntitySeq();
           recordChangelog({
             entitySeq,
