@@ -181,6 +181,7 @@ test('parseCronExpression and computeNextCronTime handle UTC schedules, leap yea
   assert.throws(() => parseCronExpression('60 * * * *'), RangeError);
   assert.throws(() => parseCronExpression('10-5 * * * *'), RangeError);
   assert.throws(() => parseCronExpression('*/0 * * * *'), RangeError);
+  assert.throws(() => parseCronExpression('1,'.repeat(200) + '1 * * * *'), RangeError);
   assert.throws(() => computeNextCronTime('0 0 31 2 *', base), RangeError);
 });
 
@@ -323,8 +324,22 @@ test('DurableTaskScheduler executes interval and cron recurring tasks across col
   );
   await sch2.cancelTask(recurringKeep.id);
 
-  // Control-plane DELETE /sessions/:id/schedules/:taskId refuses non-recurring sleep tasks with 404
+  // Control-plane GET /sessions/:id/schedules lists recurring tasks only, and DELETE refuses non-recurring sleep tasks with 404
   const sleepTask = await sch2.scheduleSleep(sidA, 5_000);
+  const listSchedulesRes = await dispatchControlPlaneRequest(
+    { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
+    {
+      method: 'GET',
+      pathname: `/sessions/${sidA}/schedules`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: {} }),
+    },
+  );
+  assert.equal(listSchedulesRes.status, 200);
+  const listedSchedules = (listSchedulesRes.body as { schedules: Array<{ id: string; kind: string }> }).schedules;
+  assert.ok(listedSchedules.every(s => s.kind === 'interval' || s.kind === 'cron'));
+  assert.equal(listedSchedules.some(s => s.id === sleepTask.id), false);
+
   const sleepDeleteRes = await dispatchControlPlaneRequest(
     { sessionPersistence: persistence, durableHarness: harness, scheduler: sch2 },
     {

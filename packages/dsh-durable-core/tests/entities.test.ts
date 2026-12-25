@@ -528,7 +528,18 @@ test('DurableEntityStore commits entities + ignorable plugin:* events atomically
   assert.equal(cpGlobalIdx.status, 200);
   assert.equal((cpGlobalIdx.body as { entities: Array<{ entityId: string }> }).entities[0]!.entityId, 'g-idx-1');
 
-  // Unknown index fails closed; >64 index values fail closed; delete/purge removes index rows
+  // Unknown index fails closed; >64 index values fail closed; invalid def.parse returns HTTP 400; delete/purge removes index rows
+  const badParseRes = await dispatchControlPlaneRequest(
+    { sessionPersistence, durableHarness: harness, entities: entityStore },
+    {
+      method: 'PUT',
+      pathname: `/sessions/${idxSid}/entities/plugin:app%2Findexed-todo/bad-1`,
+      query: {},
+      readJsonBody: async () => ({ ok: true, value: { value: null } }),
+    },
+  );
+  assert.equal(badParseRes.status, 400);
+
   assert.throws(() => entityStore.queryByIndex(IndexedTodo, 'unknown', 'x', { sessionId: idxSid }), EntityValidationError);
   await assert.rejects(
     () =>

@@ -7,6 +7,7 @@ import { isIndexedDurableStorageBackend } from './storage-backend.ts';
 
 const TASKS_TABLE = 'tasks';
 const EVENT_KEY_MAX_CHARS = 256;
+const CRON_EXPR_MAX_CHARS = 256;
 
 export type DurableScheduledTaskKind = 'resume_turn' | 'sleep' | 'wait_for_event' | 'interval' | 'cron';
 
@@ -187,6 +188,9 @@ function parseCronField(field: string, min: number, max: number, normalizeValue?
 export function parseCronExpression(expr: string): ParsedCronExpression {
   if (typeof expr !== 'string') {
     throw new RangeError('Cron expression must be a string');
+  }
+  if (expr.length === 0 || expr.length > CRON_EXPR_MAX_CHARS) {
+    throw new RangeError(`Cron expression must be between 1 and ${CRON_EXPR_MAX_CHARS} chars`);
   }
   const fields = expr.trim().split(/\s+/);
   if (fields.length !== 5 || fields[0] === '') {

@@ -752,7 +752,20 @@ export function createDurableEntityStore(options: DurableEntityStoreOptions): Du
     validateEntityType(entityType);
     validateEntityId(entityId);
     const scopeKey = validateScopeAndSession(scope, sessionId, tenantId);
-    const validatedValue = def !== undefined ? def.parse(value) : value;
+    let validatedValue: T;
+    if (def !== undefined) {
+      try {
+        validatedValue = def.parse(value);
+      } catch (err) {
+        if (err instanceof EntityValidationError) throw err;
+        throw new EntityValidationError(
+          `Invalid payload for entity "${entityType}:${entityId}": ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        );
+      }
+    } else {
+      validatedValue = value;
+    }
     const encoded = assertPayloadValid(validatedValue);
 
     const existing = storage.sql

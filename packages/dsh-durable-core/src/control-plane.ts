@@ -721,12 +721,16 @@ export async function dispatchControlPlaneRequest(
     }
 
     if (segments.length === 3 && segments[2] === 'schedules') {
-      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
       if (scheduler === undefined) return { status: 501, body: { error: 'scheduler_unavailable' } };
       const snapshot = await sessionPersistence.stat(sessionId);
       if (snapshot === undefined) {
         return { status: 404, body: { error: 'session_not_found' } };
       }
+      if (method === 'GET') {
+        const schedules = scheduler.listTasks(sessionId).filter(t => t.kind === 'interval' || t.kind === 'cron');
+        return { status: 200, body: { schedules } };
+      }
+      if (method !== 'POST') return { status: 405, body: { error: 'method_not_allowed' } };
       const body = await req.readJsonBody();
       if (!body.ok) return { status: body.status, body: { error: body.error } };
       const kind = Reflect.get(body.value, 'kind');

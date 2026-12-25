@@ -198,6 +198,10 @@ export interface DurableControlPlaneClient {
     sessionId: string,
     options?: DurableControlPlaneCallOptions,
   ): Promise<{ readonly tasks: readonly Record<string, unknown>[] }>;
+  listSchedules(
+    sessionId: string,
+    options?: DurableControlPlaneCallOptions,
+  ): Promise<{ readonly schedules: readonly Record<string, unknown>[] }>;
   createSchedule(
     sessionId: string,
     input:
@@ -537,6 +541,9 @@ export function createDurableControlPlaneClient(
     },
     listTasks(sessionId, callOptions) {
       return requestJson('GET', `/sessions/${enc(sessionId)}/tasks`, undefined, callOptions);
+    },
+    listSchedules(sessionId, callOptions) {
+      return requestJson('GET', `/sessions/${enc(sessionId)}/schedules`, undefined, callOptions);
     },
     createSchedule(sessionId, input, callOptions) {
       return requestJson('POST', `/sessions/${enc(sessionId)}/schedules`, input, callOptions);
