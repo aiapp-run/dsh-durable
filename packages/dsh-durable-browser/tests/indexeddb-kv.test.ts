@@ -3,18 +3,27 @@ import test from 'node:test';
 import { createBotPersistStore } from '@aiapp-dsh/dsh-durable-core';
 import { createIndexedDbKvHandle } from '../src/indexeddb-kv.ts';
 
-function createFakeIdbFactory(options: { abortNextPut?: boolean } = {}): IDBFactory {
+function createFakeIdbFactory(options: { abortNextPut?: boolean; failNextOpen?: boolean } = {}): IDBFactory {
   const stores = new Map<string, Map<string, unknown>>();
 
   return {
     open(_name: string) {
       const req = {
         result: undefined as unknown as IDBDatabase,
-        error: null,
+        error: null as DOMException | null,
         onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => void) | null,
         onsuccess: null as ((ev: Event) => void) | null,
         onerror: null as ((ev: Event) => void) | null,
       } as unknown as IDBOpenDBRequest;
+
+      if (options.failNextOpen) {
+        options.failNextOpen = false;
+        queueMicrotask(() => {
+          (req as { error: DOMException }).error = new DOMException('Transient open failure');
+          req.onerror?.({} as Event);
+        });
+        return req;
+      }
 
       const db = {
         objectStoreNames: {
@@ -165,4 +174,23 @@ test('createIndexedDbKvHandle supports get, put, delete, prefix list, tx abort r
 
   kv.close();
   await assert.rejects(() => kv.get('bot-persist:u1:b1'), /closed/);
+});
+
+test('createIndexedDbKvHandle recovers from transient open failures and handles Unicode/U+FFFF prefixes', async () => {
+  const factoryState = { failNextOpen: true, abortNextPut: false };
+  const kv = createIndexedDbKvHandle({ indexedDB: createFakeIdbFactory(factoryState) });
+
+  await assert.rejects(() => kv.get('k:1'), /Transient open failure/);
+
+  // Next call should retry openDatabase cleanly.
+  await kv.put('k:🚀', 'rocket');
+  await kv.put('k:\uffff', 'maxbmp');
+  await kv.put('l:other', 'skip');
+
+  const listed = await kv.list<string>({ prefix: 'k:' });
+  assert.equal(listed.get('k:🚀'), 'rocket');
+  assert.equal(listed.get('k:\uffff'), 'maxbmp');
+  assert.equal(listed.has('l:other'), false);
+
+  kv.close();
 });

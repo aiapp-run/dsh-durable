@@ -10,6 +10,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
+import { createSessionEventStream, type SessionEventStream } from './session-stream.ts';
 import type { DurableToolApprovalLedger } from './tool-approval.ts';
 
 export type DurableHarnessEvent =
@@ -58,6 +59,7 @@ export interface DurableHarnessRecoverResult {
 }
 
 export interface DurableHarness {
+  readonly events: SessionEventStream;
   subscribe(listener: (event: DurableHarnessEvent) => void): () => void;
   subscribeSession(sessionId: SessionId, listener: (event: DurableHarnessEvent) => void): () => void;
   submit<T>(input: DurableHarnessSubmitInput<T>): Promise<DurableHarnessSubmitResult<T>>;
@@ -137,6 +139,7 @@ function eventMatchesSession(event: DurableHarnessEvent, sessionId: SessionId): 
  */
 export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
   const now = deps.now ?? (() => Date.now());
+  const events = createSessionEventStream(deps.sessionPersistence);
   const listeners = new Set<(event: DurableHarnessEvent) => void>();
 
   const emit = (event: DurableHarnessEvent): void => {
@@ -150,6 +153,7 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
   };
 
   return {
+    events,
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -268,6 +272,7 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
           repairPromise = (async () => {
             await handle.append(repairClosers);
             await handle.flush();
+            events.publish(sessionId, repairClosers);
             applied = true;
             emit({
               kind: 'session_recovered',

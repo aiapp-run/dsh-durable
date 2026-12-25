@@ -47,7 +47,8 @@ export function createNodeSqliteHandle(options: NodeSqliteOptions = {}): NodeSql
     db.exec('PRAGMA synchronous = NORMAL');
   }
 
-  let inTx = false;
+  let txDepth = 0;
+  let savepointSeq = 0;
   let closed = false;
 
   return {
@@ -68,20 +69,41 @@ export function createNodeSqliteHandle(options: NodeSqliteOptions = {}): NodeSql
     },
     transactionSync<T>(closure: () => T): T {
       if (closed) throw new Error('NodeSqliteHandle is closed');
-      if (inTx) {
-        return closure();
+      if (txDepth === 0) {
+        db.exec('BEGIN IMMEDIATE');
+        txDepth = 1;
+        try {
+          const result = closure();
+          db.exec('COMMIT');
+          return result;
+        } catch (error) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // Preserve the original closure error if ROLLBACK also fails.
+          }
+          throw error;
+        } finally {
+          txDepth = 0;
+        }
       }
-      inTx = true;
-      db.exec('BEGIN IMMEDIATE');
+      const sp = `dsh_sp_${++savepointSeq}`;
+      db.exec(`SAVEPOINT ${sp}`);
+      txDepth += 1;
       try {
         const result = closure();
-        db.exec('COMMIT');
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
         return result;
       } catch (error) {
-        db.exec('ROLLBACK');
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Preserve the original closure error if savepoint rollback fails.
+        }
         throw error;
       } finally {
-        inTx = false;
+        txDepth -= 1;
       }
     },
     async sync(): Promise<void> {
@@ -107,6 +129,18 @@ function assertSafeKvKey(key: string): void {
   if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
     throw new TypeError(`Forbidden prototype key in SQLite KV: ${key}`);
   }
+}
+
+function utf8PrefixUpperBound(prefix: string): string | undefined {
+  const cps = Array.from(prefix);
+  for (let i = cps.length - 1; i >= 0; i -= 1) {
+    const cp = cps[i]!.codePointAt(0)!;
+    if (cp < 0x10ffff) {
+      const nextCp = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return `${cps.slice(0, i).join('')}${String.fromCodePoint(nextCp)}`;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -156,15 +190,23 @@ export function createNodeSqliteKvHandle(
     },
     async list<T = unknown>(options?: { prefix?: string }): Promise<Map<string, T>> {
       const prefix = options?.prefix;
+      const upper = prefix !== undefined && prefix.length > 0 ? utf8PrefixUpperBound(prefix) : undefined;
       const rows =
         prefix !== undefined && prefix.length > 0
-          ? sql.sql
-              .exec<{ key: string; value_json: string }>(
-                `SELECT key, value_json FROM ${tableName} WHERE key >= ? AND key < ? ORDER BY key ASC`,
-                prefix,
-                `${prefix}\uffff`,
-              )
-              .toArray()
+          ? upper !== undefined
+            ? sql.sql
+                .exec<{ key: string; value_json: string }>(
+                  `SELECT key, value_json FROM ${tableName} WHERE key >= ? AND key < ? ORDER BY key ASC`,
+                  prefix,
+                  upper,
+                )
+                .toArray()
+            : sql.sql
+                .exec<{ key: string; value_json: string }>(
+                  `SELECT key, value_json FROM ${tableName} WHERE key >= ? ORDER BY key ASC`,
+                  prefix,
+                )
+                .toArray()
           : sql.sql
               .exec<{ key: string; value_json: string }>(`SELECT key, value_json FROM ${tableName} ORDER BY key ASC`)
               .toArray();

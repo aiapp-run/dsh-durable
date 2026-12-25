@@ -52,6 +52,10 @@
       "types": "./dist/harness.d.ts",
       "default": "./dist/harness.js"
     },
+    "./session-stream": {
+      "types": "./dist/session-stream.d.ts",
+      "default": "./dist/session-stream.js"
+    },
     "./reliability-host": {
       "types": "./dist/reliability-host.d.ts",
       "default": "./dist/reliability-host.js"

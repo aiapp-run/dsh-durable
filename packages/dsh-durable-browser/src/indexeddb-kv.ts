@@ -48,6 +48,16 @@ function waitTransaction(tx: IDBTransaction): Promise<void> {
   });
 }
 
+function utf16PrefixUpperBound(prefix: string): string | undefined {
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return `${prefix.slice(0, i)}${String.fromCharCode(code + 1)}`;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Create a {@link DurableKvHandle} backed by browser IndexedDB.
  * Suitable for persisting `DurableCredentials`, `BotPersistStore`, and client state.
@@ -68,7 +78,11 @@ export function createIndexedDbKvHandle(options: IndexedDbKvOptions = {}): Brows
       return Promise.reject(new Error('IndexedDB KV handle is closed'));
     }
     if (!dbPromise) {
-      dbPromise = openDatabase(factory, databaseName, storeName);
+      const pending: Promise<IDBDatabase> = openDatabase(factory, databaseName, storeName).catch(error => {
+        if (dbPromise === pending) dbPromise = undefined;
+        throw error;
+      });
+      dbPromise = pending;
     }
     return dbPromise;
   };
@@ -87,8 +101,7 @@ export function createIndexedDbKvHandle(options: IndexedDbKvOptions = {}): Brows
       const db = await getDb();
       const tx = db.transaction(storeName, 'readwrite');
       const txDone = waitTransaction(tx);
-      await requestToPromise(tx.objectStore(storeName).put(value, key));
-      await txDone;
+      await Promise.all([requestToPromise(tx.objectStore(storeName).put(value, key)), txDone]);
     },
 
     async delete(key: string): Promise<boolean> {
@@ -96,14 +109,14 @@ export function createIndexedDbKvHandle(options: IndexedDbKvOptions = {}): Brows
       const db = await getDb();
       const tx = db.transaction(storeName, 'readwrite');
       const txDone = waitTransaction(tx);
+      void txDone.catch(() => undefined);
       const store = tx.objectStore(storeName);
       const existing: unknown = await requestToPromise(store.get(key));
       if (existing === undefined) {
         await txDone;
         return false;
       }
-      await requestToPromise(store.delete(key));
-      await txDone;
+      await Promise.all([requestToPromise(store.delete(key)), txDone]);
       return true;
     },
 
@@ -112,9 +125,12 @@ export function createIndexedDbKvHandle(options: IndexedDbKvOptions = {}): Brows
       const db = await getDb();
       const tx = db.transaction(storeName, 'readonly');
       const store = tx.objectStore(storeName);
+      const upper = prefix !== undefined && prefix.length > 0 ? utf16PrefixUpperBound(prefix) : undefined;
       const range =
         prefix !== undefined && prefix.length > 0 && typeof IDBKeyRange !== 'undefined'
-          ? IDBKeyRange.bound(prefix, `${prefix}\uffff`, false, false)
+          ? upper !== undefined
+            ? IDBKeyRange.bound(prefix, upper, false, true)
+            : IDBKeyRange.lowerBound(prefix, false)
           : undefined;
       const out = new Map<string, T>();
       await new Promise<void>((resolve, reject) => {

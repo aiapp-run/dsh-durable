@@ -20,6 +20,10 @@
       "types": "./dist/harness.d.ts",
       "default": "./dist/harness.js"
     },
+    "./session-stream": {
+      "types": "./dist/session-stream.d.ts",
+      "default": "./dist/session-stream.js"
+    },
     "./cloudflare": {
       "types": "./dist/cloudflare.d.ts",
       "default": "./dist/cloudflare.js"

@@ -19,6 +19,10 @@
     "./do-harness": {
       "types": "./dist/do-harness.d.ts",
       "default": "./dist/do-harness.js"
+    },
+    "./websocket-bridge": {
+      "types": "./dist/websocket-bridge.d.ts",
+      "default": "./dist/websocket-bridge.js"
     }
   },
   "dependencies": {

@@ -1,0 +1,145 @@
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
+
+export interface SessionEventSubscriberOptions {
+  readonly afterSeq?: number;
+  readonly onEvent: (event: SessionEvent) => void;
+  readonly onCatchUpComplete?: (nextSeq: number) => void;
+}
+
+export interface SessionEventStream {
+  publish(sessionId: SessionId, events: readonly SessionEvent[]): void;
+  appendAndPublish(handle: SessionHandle, events: readonly SessionEvent[]): Promise<void>;
+  subscribeWithCatchUp(sessionId: SessionId, options: SessionEventSubscriberOptions): Promise<() => void>;
+}
+
+interface SubscriberEntry {
+  buffering: boolean;
+  unsubscribed: boolean;
+  nextExpectedSeq: number;
+  readonly buffer: SessionEvent[];
+  readonly onEvent: (event: SessionEvent) => void;
+}
+
+function deliverSafely(entry: SubscriberEntry, event: SessionEvent): void {
+  if (entry.unsubscribed || event.seq < entry.nextExpectedSeq) return;
+  entry.nextExpectedSeq = event.seq + 1;
+  try {
+    entry.onEvent(event);
+  } catch {
+    // Isolate subscriber exceptions so peer subscribers and writers stay unaffected.
+  }
+}
+
+/**
+ * Create a cursor-based {@link SessionEventStream} providing zero-gap,
+ * zero-duplicate persisted catch-up followed by live event delivery.
+ */
+export function createSessionEventStream(sessionPersistence: SessionPersistence): SessionEventStream {
+  const subscribersBySession = new Map<SessionId, Set<SubscriberEntry>>();
+
+  const removeEntry = (sessionId: SessionId, entry: SubscriberEntry): void => {
+    entry.unsubscribed = true;
+    entry.buffer.length = 0;
+    const set = subscribersBySession.get(sessionId);
+    if (!set) return;
+    set.delete(entry);
+    if (set.size === 0) {
+      subscribersBySession.delete(sessionId);
+    }
+  };
+
+  const publish = (sessionId: SessionId, events: readonly SessionEvent[]): void => {
+    if (events.length === 0) return;
+    const set = subscribersBySession.get(sessionId);
+    if (!set || set.size === 0) return;
+    for (const entry of [...set]) {
+      if (entry.unsubscribed) continue;
+      if (entry.buffering) {
+        for (const event of events) {
+          entry.buffer.push(event);
+        }
+        continue;
+      }
+      for (const event of events) {
+        deliverSafely(entry, event);
+      }
+    }
+  };
+
+  return {
+    publish,
+
+    async appendAndPublish(handle: SessionHandle, events: readonly SessionEvent[]): Promise<void> {
+      await handle.append(events);
+      publish(handle.id, events);
+    },
+
+    async subscribeWithCatchUp(
+      sessionId: SessionId,
+      options: SessionEventSubscriberOptions,
+    ): Promise<() => void> {
+      const afterSeq = options.afterSeq ?? 0;
+      if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+        throw new RangeError(`afterSeq must be a non-negative safe integer, got ${String(afterSeq)}`);
+      }
+
+      const entry: SubscriberEntry = {
+        buffering: true,
+        unsubscribed: false,
+        nextExpectedSeq: afterSeq,
+        buffer: [],
+        onEvent: options.onEvent,
+      };
+      let set = subscribersBySession.get(sessionId);
+      if (!set) {
+        set = new Set();
+        subscribersBySession.set(sessionId, set);
+      }
+      set.add(entry);
+
+      let persistedEvents: readonly SessionEvent[];
+      try {
+        const handle = await sessionPersistence.open(sessionId, 'read');
+        try {
+          const readResult = await handle.read(afterSeq);
+          persistedEvents = readResult.events;
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        removeEntry(sessionId, entry);
+        throw error;
+      }
+
+      if (entry.unsubscribed) {
+        removeEntry(sessionId, entry);
+        return () => {};
+      }
+
+      for (const event of persistedEvents) {
+        if (entry.unsubscribed) break;
+        deliverSafely(entry, event);
+      }
+
+      for (const event of entry.buffer) {
+        if (entry.unsubscribed) break;
+        deliverSafely(entry, event);
+      }
+      entry.buffer.length = 0;
+      entry.buffering = false;
+
+      if (!entry.unsubscribed && options.onCatchUpComplete) {
+        try {
+          options.onCatchUpComplete(entry.nextExpectedSeq);
+        } catch {
+          // Isolate subscriber callback errors.
+        }
+      }
+
+      return () => {
+        removeEntry(sessionId, entry);
+      };
+    },
+  };
+}
