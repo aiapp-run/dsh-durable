@@ -73,6 +73,10 @@
       "types": "./dist/compaction.d.ts",
       "default": "./dist/compaction.js"
     },
+    "./dsh-adapters": {
+      "types": "./dist/dsh-adapters.d.ts",
+      "default": "./dist/dsh-adapters.js"
+    },
     "./session-stream": {
       "types": "./dist/session-stream.d.ts",
       "default": "./dist/session-stream.js"

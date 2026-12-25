@@ -120,7 +120,14 @@ test('DurableTaskScheduler GC prunes terminal tasks by retentionMs and maxHistor
 
   fakeNow += 50;
   await scheduler.processDueTasks();
+  // Freshly fired tasks stay readable for immediate post-wake getTask() inspection until pruneHistory() runs.
+  assert.equal(scheduler.getTask(t1.id)?.status, 'resolved');
+  assert.equal(scheduler.getTask(t2.id)?.status, 'resolved');
+  assert.equal(scheduler.getTask(t3.id)?.status, 'resolved');
+
   // maxHistoryRecords=1 retains only the newest terminal task alongside the pending task.
+  const prunedExcess = await scheduler.pruneHistory();
+  assert.equal(prunedExcess, 2);
   assert.equal(scheduler.listTasks(sid).length, 2);
   assert.equal(scheduler.getTask(pendingKeep.id)?.status, 'pending');
   const remainingTerminal = scheduler.listTasks(sid).filter(t => t.status !== 'pending');

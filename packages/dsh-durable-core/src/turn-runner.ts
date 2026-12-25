@@ -13,6 +13,7 @@ import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage';
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 
 type JsonValue = Exclude<ToolExecutionResult['value'], undefined>;
+import { compactOpenSessionHandle, computeActiveSurfaceSeqs } from './compaction.ts';
 import type { DurableToolReplayPolicy, DurableToolSideEffect } from './contracts.ts';
 import type { DurablePolicyRuntime, RequestBeginResult } from './durable-policy-plugin.ts';
 import type { DurableHarness } from './harness.ts';
@@ -64,6 +65,23 @@ export class TurnStepTimeoutError extends Error {
   }
 }
 
+export class RetryableModelError extends Error {
+  readonly code: string;
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(
+    message: string,
+    options: { readonly code?: string; readonly status?: number; readonly retryAfterMs?: number; readonly cause?: unknown } = {},
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'RetryableModelError';
+    this.code = options.code ?? 'RATE_LIMIT';
+    if (options.status !== undefined) this.status = options.status;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+  }
+}
+
 export interface DurableTurnModelToolCall {
   readonly callId: string;
   readonly name: string;
@@ -72,6 +90,8 @@ export interface DurableTurnModelToolCall {
 
 export interface DurableTurnModelStepResult {
   readonly text?: string;
+  readonly reasoning?: string;
+  readonly usage?: SessionEvent<'assistant/message'>['data']['usage'];
   readonly toolCalls?: readonly DurableTurnModelToolCall[];
   readonly provider?: string;
   readonly model?: string;
@@ -91,7 +111,7 @@ export interface DurableTurnModelAdapter {
 
 export type DurableTurnToolSuspension =
   | { readonly kind: 'sleep'; readonly delayMs: number; readonly payload?: unknown }
-  | { readonly kind: 'wait_for_event'; readonly eventKey: string; readonly timeoutMs?: number };
+  | { readonly kind: 'wait_for_event'; readonly eventKey: string; readonly timeoutMs?: number; readonly taskId?: string };
 
 export type DurableTurnToolExecuteOutcome =
   | ToolExecutionResult
@@ -126,6 +146,7 @@ export type DurableTurnStatus =
   | 'blocked_reconciliation'
   | 'sleeping'
   | 'waiting_for_event'
+  | 'retrying'
   | 'completed'
   | 'cancelled'
   | 'failed';
@@ -168,6 +189,8 @@ export interface DurableTurnState {
   readonly pendingSuspension?: DurableTurnPendingSuspension;
   readonly blockedCallId?: string;
   readonly errorCode?: string;
+  readonly retryAttempt?: number;
+  readonly nextRetryAt?: number;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -192,7 +215,27 @@ export type DurableTurnRunOutcome =
   | { readonly status: 'blocked_reconciliation'; readonly state: DurableTurnState; readonly callId: string }
   | { readonly status: 'sleeping'; readonly state: DurableTurnState; readonly taskId: string }
   | { readonly status: 'waiting_for_event'; readonly state: DurableTurnState; readonly taskId: string; readonly eventKey: string }
+  | {
+      readonly status: 'retrying';
+      readonly state: DurableTurnState;
+      readonly taskId: string;
+      readonly retryAttempt: number;
+      readonly retryAt: number;
+    }
   | { readonly status: 'duplicate'; readonly duplicate: Exclude<RequestBeginResult, { kind: 'admitted' }> };
+
+export interface DurableTurnRetryPolicy {
+  readonly maxRetries: number;
+  readonly initialDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly backoffFactor?: number;
+}
+
+export interface DurableTurnAutoCompactConfig {
+  readonly maxSurfaceEvents: number;
+  readonly keepRecent?: number;
+  readonly summarize: (events: readonly SessionEvent[]) => Promise<string> | string;
+}
 
 export interface DurableTurnRunnerOptions {
   readonly backend: StorageBackend;
@@ -209,6 +252,8 @@ export interface DurableTurnRunnerOptions {
     'scheduleResumeTurn' | 'scheduleSleep' | 'waitForEvent' | 'getTask' | 'cancelTask'
   >;
   readonly observer?: DurableObserver;
+  readonly retryPolicy?: DurableTurnRetryPolicy;
+  readonly autoCompact?: DurableTurnAutoCompactConfig;
   readonly maxSteps?: number;
   readonly stepTimeoutMs?: number;
   readonly retentionMs?: number;
@@ -250,6 +295,7 @@ function isTurnStatus(value: unknown): value is DurableTurnStatus {
     value === 'blocked_reconciliation' ||
     value === 'sleeping' ||
     value === 'waiting_for_event' ||
+    value === 'retrying' ||
     value === 'completed' ||
     value === 'cancelled' ||
     value === 'failed'
@@ -356,7 +402,9 @@ async function runWithStepTimeout<T>(
     tryUnrefTimer(timer);
   });
   try {
-    return await Promise.race([fn(handle.signal), timeoutPromise]);
+    const workPromise = fn(handle.signal);
+    workPromise.catch(() => undefined);
+    return await Promise.race([workPromise, timeoutPromise]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -453,6 +501,8 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
   const pendingArguments = Reflect.get(raw, 'pendingArguments');
   const blockedCallId = Reflect.get(raw, 'blockedCallId');
   const errorCode = Reflect.get(raw, 'errorCode');
+  const retryAttempt = Reflect.get(raw, 'retryAttempt');
+  const nextRetryAt = Reflect.get(raw, 'nextRetryAt');
   return {
     turnId,
     requestId,
@@ -469,6 +519,8 @@ function parseStoredTurnRecord(raw: unknown): StoredTurnRecord | undefined {
     ...(typeof pendingArguments === 'string' ? { pendingArguments } : {}),
     ...(typeof blockedCallId === 'string' ? { blockedCallId } : {}),
     ...(typeof errorCode === 'string' ? { errorCode } : {}),
+    ...(typeof retryAttempt === 'number' && Number.isSafeInteger(retryAttempt) && retryAttempt >= 0 ? { retryAttempt } : {}),
+    ...(typeof nextRetryAt === 'number' && Number.isSafeInteger(nextRetryAt) && nextRetryAt >= 0 ? { nextRetryAt } : {}),
   };
 }
 
@@ -485,9 +537,53 @@ function redactTurnState(record: StoredTurnRecord): DurableTurnState {
     ...(record.pendingSuspension !== undefined ? { pendingSuspension: record.pendingSuspension } : {}),
     ...(record.blockedCallId !== undefined ? { blockedCallId: record.blockedCallId } : {}),
     ...(record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
+    ...(record.retryAttempt !== undefined ? { retryAttempt: record.retryAttempt } : {}),
+    ...(record.nextRetryAt !== undefined ? { nextRetryAt: record.nextRetryAt } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
+}
+
+const RETRYABLE_FAILURE_CODES = new Set([
+  'RATE_LIMIT',
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'STREAM_CLOSED',
+  'EMPTY_RESPONSE',
+  'QUOTA',
+]);
+
+export function isRetryableModelError(
+  error: unknown,
+): { readonly code: string; readonly retryAfterMs?: number } | undefined {
+  if (error instanceof RetryableModelError) {
+    return {
+      code: error.code,
+      ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+    };
+  }
+  if (typeof error !== 'object' || error === null) return undefined;
+  const code = Reflect.get(error, 'code');
+  const status = Reflect.get(error, 'status');
+  const retryAfterMs = Reflect.get(error, 'providerRetryAfterMs') ?? Reflect.get(error, 'retryAfterMs');
+  const safeRetryAfter =
+    typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0
+      ? Math.trunc(retryAfterMs)
+      : undefined;
+  if (typeof status === 'number' && (status === 429 || (status >= 500 && status < 600))) {
+    return {
+      code: typeof code === 'string' && code.length > 0 ? code : `HTTP_${status}`,
+      ...(safeRetryAfter !== undefined ? { retryAfterMs: safeRetryAfter } : {}),
+    };
+  }
+  if (typeof code === 'string' && RETRYABLE_FAILURE_CODES.has(code)) {
+    return {
+      code,
+      ...(safeRetryAfter !== undefined ? { retryAfterMs: safeRetryAfter } : {}),
+    };
+  }
+  return undefined;
 }
 
 function toJsonValue(value: unknown): JsonValue {
@@ -933,14 +1029,55 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
           throw new Error('Tool suspension requires DurableTurnRunnerOptions.scheduler');
         }
         const susp = execOutcome.suspension;
+        const existingTask =
+          susp.kind === 'wait_for_event' && susp.taskId !== undefined
+            ? options.scheduler.getTask(susp.taskId)
+            : undefined;
+        if (
+          existingTask !== undefined &&
+          (existingTask.status === 'resolved' || existingTask.status === 'timed_out')
+        ) {
+          const wakePayload: { [key: string]: JsonValue } = {
+            kind: existingTask.kind,
+            status: existingTask.status,
+            timedOut: existingTask.status === 'timed_out',
+            ...(existingTask.eventKey !== undefined ? { eventKey: existingTask.eventKey } : {}),
+            ...(existingTask.payload !== undefined ? { payload: toJsonValue(existingTask.payload) } : {}),
+          };
+          const wakeResult: ToolExecutionResult = {
+            isError: false,
+            value: wakePayload,
+            content: [{ type: 'text', text: JSON.stringify(wakePayload) }],
+          };
+          const completedAt = now();
+          await options.policy.toolReplay.recordResult(call.callId, wakeResult).catch(() => undefined);
+          await appendAndFlush(handle, [
+            buildToolResultEvent(seqRef.value++, completedAt, current.turn, current.step, call.callId, wakeResult),
+          ]);
+          emitDurableTrace(options.observer, {
+            kind: 'tool_execute',
+            sessionId,
+            turn: current.turn,
+            step: current.step,
+            callId: call.callId,
+            toolName: call.name,
+            durationMs: Math.max(0, completedAt - toolStart),
+            isError: false,
+            source: 'executed',
+            time: completedAt,
+          });
+          continue;
+        }
         const task =
-          susp.kind === 'sleep'
-            ? await options.scheduler.scheduleSleep(sessionId, susp.delayMs, susp.payload)
-            : await options.scheduler.waitForEvent(
-                sessionId,
-                susp.eventKey,
-                susp.timeoutMs !== undefined ? { timeoutMs: susp.timeoutMs } : undefined,
-              );
+          existingTask !== undefined
+            ? existingTask
+            : susp.kind === 'sleep'
+              ? await options.scheduler.scheduleSleep(sessionId, susp.delayMs, susp.payload)
+              : await options.scheduler.waitForEvent(
+                  sessionId,
+                  susp.eventKey,
+                  susp.timeoutMs !== undefined ? { timeoutMs: susp.timeoutMs } : undefined,
+                );
         const suspendedAt = now();
         const nextStatus: DurableTurnStatus = susp.kind === 'sleep' ? 'sleeping' : 'waiting_for_event';
         current = await saveRecord({
@@ -1059,28 +1196,110 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         }
       }
 
-      const history = (await handle.read(0)).events;
-      const modelStart = now();
-      const modelResult = await runWithStepTimeout(stepTimeoutMs, signal, stepSignal =>
-        options.model.generateStep({
-          sessionId,
-          turn: current.turn,
-          step,
-          events: history,
-          ...(stepSignal !== undefined ? { signal: stepSignal } : {}),
-          onDelta(delta) {
-            options.durableHarness.events.publishDelta({
+      let history = (await handle.read(0)).events;
+      if (options.autoCompact !== undefined) {
+        const activeCount = computeActiveSurfaceSeqs(history).filter(
+          seq => history[seq]?.type !== 'system/message',
+        ).length;
+        if (activeCount >= options.autoCompact.maxSurfaceEvents) {
+          try {
+            const compacted = await compactOpenSessionHandle({
+              handle,
+              durableHarness: options.durableHarness,
               sessionId,
-              turn: current.turn,
-              step,
-              channel: delta.channel,
-              delta: delta.delta,
+              keepRecent: options.autoCompact.keepRecent ?? 2,
+              summarize: options.autoCompact.summarize,
+              observer: options.observer,
+              now,
             });
-          },
-        }),
-      );
+            history = (await handle.read(0)).events;
+            seqRef.value = compacted.totalEventCount;
+          } catch {
+            // Degrade gracefully when auto-compaction cannot summarize or range is ineligible.
+          }
+        }
+      }
+
+      const modelStart = now();
+      let modelResult: DurableTurnModelStepResult;
+      try {
+        modelResult = await runWithStepTimeout(stepTimeoutMs, signal, stepSignal =>
+          options.model.generateStep({
+            sessionId,
+            turn: current.turn,
+            step,
+            events: history,
+            ...(stepSignal !== undefined ? { signal: stepSignal } : {}),
+            onDelta(delta) {
+              options.durableHarness.events.publishDelta({
+                sessionId,
+                turn: current.turn,
+                step,
+                channel: delta.channel,
+                delta: delta.delta,
+              });
+            },
+          }),
+        );
+      } catch (error) {
+        const retryInfo = !signal?.aborted ? isRetryableModelError(error) : undefined;
+        const currentAttempt = current.retryAttempt ?? 0;
+        if (
+          retryInfo !== undefined &&
+          options.retryPolicy !== undefined &&
+          options.scheduler !== undefined &&
+          currentAttempt < options.retryPolicy.maxRetries
+        ) {
+          const factor = options.retryPolicy.backoffFactor ?? 2;
+          const computed = Math.round(options.retryPolicy.initialDelayMs * Math.pow(factor, currentAttempt));
+          const bounded = Math.min(options.retryPolicy.maxDelayMs, Math.max(0, computed));
+          const delayMs =
+            retryInfo.retryAfterMs !== undefined
+              ? Math.min(options.retryPolicy.maxDelayMs, Math.max(bounded, retryInfo.retryAfterMs))
+              : bounded;
+          const task = await options.scheduler.scheduleResumeTurn(sessionId, delayMs);
+          const retryAttempt = currentAttempt + 1;
+          const retryAt = task.wakeAt ?? now() + delayMs;
+          const pausedAt = now();
+          current = await saveRecord({
+            ...current,
+            status: 'retrying',
+            retryAttempt,
+            nextRetryAt: retryAt,
+            errorCode: retryInfo.code,
+            updatedAt: pausedAt,
+          });
+          emitDurableTrace(options.observer, {
+            kind: 'turn_end',
+            sessionId,
+            turnId: current.turnId,
+            turn: current.turn,
+            status: 'retrying',
+            durationMs: Math.max(0, pausedAt - current.createdAt),
+            errorCode: retryInfo.code,
+            time: pausedAt,
+          });
+          return {
+            status: 'retrying',
+            state: redactTurnState(current),
+            taskId: task.id,
+            retryAttempt,
+            retryAt,
+          };
+        }
+        throw error;
+      }
       const modelEnd = now();
       signal?.throwIfAborted();
+      if (current.retryAttempt !== undefined || current.nextRetryAt !== undefined) {
+        current = await saveRecord({
+          ...current,
+          retryAttempt: 0,
+          nextRetryAt: undefined,
+          errorCode: undefined,
+          updatedAt: modelEnd,
+        });
+      }
 
       const toolCalls = modelResult.toolCalls ?? [];
       emitDurableTrace(options.observer, {
@@ -1093,9 +1312,13 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
         time: modelEnd,
       });
       const content: Array<
+        | { readonly type: 'reasoning'; readonly text: string }
         | { readonly type: 'text'; readonly text: string }
         | { readonly type: 'tool-call'; readonly id: ToolCallIdType; readonly name: string; readonly arguments: string }
       > = [];
+      if (modelResult.reasoning !== undefined && modelResult.reasoning.length > 0) {
+        content.push({ type: 'reasoning', text: modelResult.reasoning });
+      }
       if (modelResult.text !== undefined && modelResult.text.length > 0) {
         content.push({ type: 'text', text: modelResult.text });
       }
@@ -1119,6 +1342,7 @@ export function createDurableTurnRunner(options: DurableTurnRunnerOptions): Dura
             turn: current.turn,
             step,
             stream: [],
+            ...(modelResult.usage !== undefined ? { usage: modelResult.usage } : {}),
             message: {
               id: makeMessageId(),
               role: 'assistant',

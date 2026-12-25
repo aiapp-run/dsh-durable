@@ -8,6 +8,7 @@ import * as schedulerPkg from '@aiapp-dsh/dsh-durable/scheduler';
 import * as observerPkg from '@aiapp-dsh/dsh-durable/observer';
 import * as subagentPkg from '@aiapp-dsh/dsh-durable/subagent';
 import * as compactionPkg from '@aiapp-dsh/dsh-durable/compaction';
+import * as dshAdaptersPkg from '@aiapp-dsh/dsh-durable/dsh-adapters';
 import * as sessionStreamPkg from '@aiapp-dsh/dsh-durable/session-stream';
 import * as wsProtocolPkg from '@aiapp-dsh/dsh-durable/ws-protocol';
 import * as controlPlanePkg from '@aiapp-dsh/dsh-durable/control-plane';
@@ -22,6 +23,7 @@ import * as distScheduler from '../dist/scheduler.js';
 import * as distObserver from '../dist/observer.js';
 import * as distSubagent from '../dist/subagent.js';
 import * as distCompaction from '../dist/compaction.js';
+import * as distDshAdapters from '../dist/dsh-adapters.js';
 import * as distSessionStream from '../dist/session-stream.js';
 import * as distWsProtocol from '../dist/ws-protocol.js';
 import * as distControlPlane from '../dist/control-plane.js';
@@ -64,6 +66,12 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
   for (const mod of [compactionPkg, distCompaction]) {
     assert.equal(typeof mod.compactSession, 'function');
     assert.equal(typeof mod.computeActiveSurfaceSeqs, 'function');
+  }
+
+  for (const mod of [dshAdaptersPkg, distDshAdapters]) {
+    assert.equal(typeof mod.createDshLlmTurnAdapter, 'function');
+    assert.equal(typeof mod.createDshToolExecutorAdapter, 'function');
+    assert.equal(typeof mod.deriveModelMessagesFromEvents, 'function');
   }
 
   for (const mod of [sessionStreamPkg, distSessionStream]) {

@@ -21,6 +21,7 @@ export type DurableTraceEvent =
         | 'blocked_reconciliation'
         | 'sleeping'
         | 'waiting_for_event'
+        | 'retrying'
         | 'failed';
       readonly durationMs: number;
       readonly errorCode?: string;

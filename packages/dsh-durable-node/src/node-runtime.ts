@@ -21,7 +21,9 @@ import {
   type DurableTaskScheduler,
   type DurableToolApprovalLedger,
   type DurableTurnApprovalDecider,
+  type DurableTurnAutoCompactConfig,
   type DurableTurnModelAdapter,
+  type DurableTurnRetryPolicy,
   type DurableTurnRunner,
   type DurableTurnToolExecutor,
 } from '@aiapp-dsh/dsh-durable-core';
@@ -33,6 +35,8 @@ export interface NodeDurableTurnsConfig {
   readonly requireApproval?: DurableTurnApprovalDecider;
   readonly maxSteps?: number;
   readonly stepTimeoutMs?: number;
+  readonly retryPolicy?: DurableTurnRetryPolicy;
+  readonly autoCompact?: DurableTurnAutoCompactConfig;
   readonly retentionMs?: number;
   readonly maxHistoryRecords?: number;
   readonly unitName?: string;
@@ -248,6 +252,8 @@ export async function createNodeDurableRuntime(
         scheduler,
         ...(options.observer !== undefined ? { observer: options.observer } : {}),
         ...(options.turns.requireApproval !== undefined ? { requireApproval: options.turns.requireApproval } : {}),
+        ...(options.turns.retryPolicy !== undefined ? { retryPolicy: options.turns.retryPolicy } : {}),
+        ...(options.turns.autoCompact !== undefined ? { autoCompact: options.turns.autoCompact } : {}),
         ...(options.turns.maxSteps !== undefined ? { maxSteps: options.turns.maxSteps } : {}),
         ...(options.turns.stepTimeoutMs !== undefined ? { stepTimeoutMs: options.turns.stepTimeoutMs } : {}),
         ...(options.turns.retentionMs !== undefined ? { retentionMs: options.turns.retentionMs } : {}),

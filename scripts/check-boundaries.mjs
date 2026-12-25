@@ -32,7 +32,7 @@ const BROWSER_FORBIDDEN_PATTERNS = [
   { re: /['"]@aiapp-dsh\/dsh-durable-core['"]/, label: 'root @aiapp-dsh/dsh-durable-core barrel import in dsh-durable-browser (use pure subpath like /contracts, /payload-scan, /ws-protocol)' },
 ];
 
-const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts', 'turn-runner.ts', 'scheduler.ts', 'observer.ts', 'subagent.ts', 'compaction.ts', 'session-stream.ts', 'ws-protocol.ts', 'control-plane.ts'];
+const UMBRELLA_CORE_ENTRYPOINTS = ['index.ts', 'core.ts', 'harness.ts', 'turn-runner.ts', 'scheduler.ts', 'observer.ts', 'subagent.ts', 'compaction.ts', 'dsh-adapters.ts', 'session-stream.ts', 'ws-protocol.ts', 'control-plane.ts'];
 
 const UMBRELLA_FORBIDDEN_IMPORTS = [
   { re: /['"]@aiapp-dsh\/dsh-durable-(?:cloudflare|browser|node)['"]/, label: 'runtime-specific @aiapp-dsh/dsh-durable-* import in core umbrella entrypoint' },

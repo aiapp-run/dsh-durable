@@ -13,6 +13,7 @@ export * from './scheduler.ts';
 export * from './observer.ts';
 export * from './subagent.ts';
 export * from './compaction.ts';
+export * from './dsh-adapters.ts';
 export * from './session-stream.ts';
 export * from './ws-protocol.ts';
 export * from './control-plane.ts';

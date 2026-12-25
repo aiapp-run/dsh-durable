@@ -83,13 +83,52 @@ export class TestDurableObject extends DurableObject {
       turns: {
         requireApproval: call =>
           call.name === 'delete_temp' ? { v: 1, tool: call.name } : undefined,
+        retryPolicy: { maxRetries: 2, initialDelayMs: 60, maxDelayMs: 300 },
+        autoCompact: {
+          maxSurfaceEvents: 8,
+          keepRecent: 2,
+          summarize: evs => 'Auto-compacted ' + evs.length + ' messages',
+        },
         model: {
           async generateStep({ sessionId, step, events, signal, onDelta }) {
-            if (events.some(e => e.type === 'user/message' && JSON.stringify(e).includes('cancel-in-workerd'))) {
+            const logText = JSON.stringify(events);
+            if (logText.includes('Child auto task')) {
+              return { text: 'Child auto task done.' };
+            }
+            if (logText.includes('cancel-in-workerd')) {
               onDelta?.({ channel: 'text', delta: 'cancelling-stream ' });
               await new Promise((_resolve, reject) => {
                 signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
               });
+            }
+            if (logText.includes('retry-in-workerd')) {
+              const marker = await ctx.storage.get('retry_once_' + sessionId);
+              if (!marker) {
+                await ctx.storage.put('retry_once_' + sessionId, true);
+                throw Object.assign(new Error('Rate limited'), { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 60 });
+              }
+              return { text: 'Retry succeeded after eviction.' };
+            }
+            if (logText.includes('sleep-in-workerd')) {
+              if (step === 1) {
+                return {
+                  text: 'Going to sleep',
+                  toolCalls: [{ callId: sessionId + '-call-sleep', name: 'sleep_tool', arguments: '{}' }],
+                };
+              }
+              return { text: 'Woke from sleep.' };
+            }
+            if (logText.includes('wait-in-workerd')) {
+              if (step === 1) {
+                return {
+                  text: 'Waiting for payment',
+                  toolCalls: [{ callId: sessionId + '-call-wait', name: 'wait_tool', arguments: '{}' }],
+                };
+              }
+              return { text: 'Payment signal received.' };
+            }
+            if (logText.includes('Child auto task')) {
+              return { text: 'Child auto task done.' };
             }
             if (step === 1) {
               onDelta?.({ channel: 'reasoning', delta: 'planning-step-1 ' });
@@ -104,7 +143,19 @@ export class TestDurableObject extends DurableObject {
           },
         },
         tools: {
-          async execute() {
+          async execute({ name }) {
+            if (name === 'sleep_tool') {
+              return {
+                suspended: true,
+                suspension: { kind: 'sleep', delayMs: 80, payload: { woke: 'sleep-ok' } },
+              };
+            }
+            if (name === 'wait_tool') {
+              return {
+                suspended: true,
+                suspension: { kind: 'wait_for_event', eventKey: 'payment:ok', timeoutMs: 5000 },
+              };
+            }
             return {
               isError: false,
               value: { deleted: true },
@@ -140,6 +191,10 @@ export class TestDurableObject extends DurableObject {
           await runtime.scheduler.scheduleResumeTurn(sid as never, 80);
           await this.controller.hibernate();
           return Response.json({ evicted: true });
+        }
+        if (url.pathname === '/_test/hibernate') {
+          await this.controller.hibernate();
+          return Response.json({ hibernated: true });
         }
         return undefined;
       },
@@ -503,7 +558,100 @@ const mainWorker :Workerd.Worker = (
   assert.equal(introspectText.includes('pendingApprovalToken'), false);
   assert.equal(introspectText.includes('"token":'), false);
 
-  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + WS Delta/Presence + Cancel/Queue + Subagent + Compact + Introspect).');
+  // 10. Turn sleep -> hibernate() cold eviction -> alarm() wakes and completes turn.
+  assert.equal((await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ id: 'wd-sleep-1', createdAt: 3000 }) })).status, 201);
+  const sleepRes = await fetch(`${baseUrl}/sessions/wd-sleep-1/turns`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-sleep-1', prompt: 'sleep-in-workerd' }),
+  });
+  assert.equal(sleepRes.status, 202);
+  assert.equal((await sleepRes.json()).outcome.status, 'sleeping');
+  assert.equal((await fetch(`${baseUrl}/_test/hibernate`, { headers: authHeaders })).status, 200);
+  let sleepDone = false;
+  for (let i = 0; i < 60; i += 1) {
+    const t = await (await fetch(`${baseUrl}/sessions/wd-sleep-1/turn`, { headers: authHeaders })).json();
+    if (t.turn?.status === 'completed') {
+      sleepDone = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(sleepDone, true, 'sleep turn must wake via DO alarm after hibernate()');
+
+  // 11. Turn waitForEvent -> hibernate() cold eviction -> POST /events/signal + resumeTurn completes.
+  assert.equal((await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ id: 'wd-wait-1', createdAt: 3100 }) })).status, 201);
+  const waitRes = await fetch(`${baseUrl}/sessions/wd-wait-1/turns`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-wait-1', prompt: 'wait-in-workerd' }),
+  });
+  assert.equal(waitRes.status, 202);
+  assert.equal((await waitRes.json()).outcome.status, 'waiting_for_event');
+  assert.equal((await fetch(`${baseUrl}/_test/hibernate`, { headers: authHeaders })).status, 200);
+  const sigPayRes = await fetch(`${baseUrl}/sessions/wd-wait-1/events/signal`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ eventKey: 'payment:ok', payload: { tx: 'tx-wd-9' } }),
+  });
+  assert.equal(sigPayRes.status, 200);
+  assert.equal((await sigPayRes.json()).resolvedCount, 1);
+  const waitTurnCheck = await fetch(`${baseUrl}/sessions/wd-wait-1/turn`, { headers: authHeaders });
+  assert.equal(waitTurnCheck.status, 200);
+  assert.equal((await waitTurnCheck.json()).turn.status, 'completed');
+
+  // 12. Persisted 429 retry backoff -> hibernate() cold eviction -> alarm() retries to completed.
+  assert.equal((await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ id: 'wd-retry-1', createdAt: 3200 }) })).status, 201);
+  const retryRes = await fetch(`${baseUrl}/sessions/wd-retry-1/turns`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requestId: 'req-wd-retry-1', prompt: 'retry-in-workerd' }),
+  });
+  assert.equal(retryRes.status, 202);
+  assert.equal((await retryRes.json()).outcome.status, 'retrying');
+  assert.equal((await fetch(`${baseUrl}/_test/hibernate`, { headers: authHeaders })).status, 200);
+  let retryDone = false;
+  for (let i = 0; i < 60; i += 1) {
+    const t = await (await fetch(`${baseUrl}/sessions/wd-retry-1/turn`, { headers: authHeaders })).json();
+    if (t.turn?.status === 'completed') {
+      retryDone = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(retryDone, true, '429 retry turn must resume and complete via DO alarm after hibernate()');
+
+  // 13. Subagent autoRun: true executes child turn automatically and resolves parent wait task.
+  const autoSubRes = await fetch(`${baseUrl}/sessions/wd-turn-1/subagents`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ subagentKey: 'wd-auto-1', prompt: 'Child auto task', autoRun: true }),
+  });
+  assert.equal(autoSubRes.status, 201);
+  const autoSubBody = await autoSubRes.json();
+  assert.equal(autoSubBody.autoStarted, true);
+  let autoSubDone = false;
+  for (let i = 0; i < 40; i += 1) {
+    const list = await (await fetch(`${baseUrl}/sessions/wd-turn-1/subagents`, { headers: authHeaders })).json();
+    const found = list.subagents.find(s => s.id === autoSubBody.subagent.id);
+    if (found?.status === 'completed') {
+      autoSubDone = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(autoSubDone, true, 'autoRun subagent must complete automatically');
+
+  // 14. Multi-session /introspect approval isolation.
+  assert.equal((await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ id: 'wd-iso-a', createdAt: 3300 }) })).status, 201);
+  assert.equal((await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ id: 'wd-iso-b', createdAt: 3301 }) })).status, 201);
+  assert.equal((await fetch(`${baseUrl}/sessions/wd-iso-a/turns`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ requestId: 'req-iso-a', prompt: 'iso A' }) })).status, 202);
+  assert.equal((await fetch(`${baseUrl}/sessions/wd-iso-b/turns`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ requestId: 'req-iso-b', prompt: 'iso B' }) })).status, 202);
+  const isoAIntrospect = await (await fetch(`${baseUrl}/sessions/wd-iso-a/introspect`, { headers: authHeaders })).json();
+  assert.equal(isoAIntrospect.pendingApprovals.length, 1);
+  assert.equal(isoAIntrospect.pendingApprovals[0].request.sessionId, 'wd-iso-a');
+
+  console.log('workerd E2E verification passed (DO SQLite + Cold-Eviction Alarm + Sleep/Wait/429-Retry + AutoRun Subagent + Compact + Multi-Session Introspect).');
 } finally {
   if (child && !child.killed) {
     child.kill('SIGKILL');

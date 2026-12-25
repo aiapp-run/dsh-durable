@@ -190,14 +190,14 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
     }
   };
 
-  const pruneHistoryLocked = async (kv: KvUnit): Promise<number> => {
+  const pruneHistoryLocked = async (kv: KvUnit, excludeIds?: ReadonlySet<string>): Promise<number> => {
     if (retentionMs === undefined && maxHistoryRecords === undefined) return 0;
     const cutoff = retentionMs !== undefined ? now() - retentionMs : undefined;
     const toDelete = new Set<string>();
     const retainedTerminal: DurableScheduledTask[] = [];
 
     for (const task of tasks.values()) {
-      if (task.status === 'pending') continue;
+      if (task.status === 'pending' || excludeIds?.has(task.id)) continue;
       if (cutoff !== undefined && task.updatedAt <= cutoff) {
         toDelete.add(task.id);
       } else {
@@ -369,7 +369,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
         }
         if (matches.length > 0) {
           await syncHostAlarm();
-          await pruneHistoryLocked(kv);
+          await pruneHistoryLocked(kv, new Set(matches.map(t => t.id)));
         }
         return matches;
       });
@@ -425,7 +425,7 @@ export function createDurableTaskScheduler(options: DurableTaskSchedulerOptions)
           await syncHostAlarm();
         }
         if (fired.length > 0) {
-          await pruneHistoryLocked(kv);
+          await pruneHistoryLocked(kv, new Set(fired.map(t => t.id)));
         }
         return fired;
       });
