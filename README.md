@@ -17,23 +17,23 @@ Inspired by [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi)
 | --- | --- | --- |
 | [`@aiapp-dsh/dsh-durable`](./packages/dsh-durable) | Unified entrypoint package: root `.` / `./core` / `./harness` / `./session-stream` / `./ws-protocol` re-export runtime-agnostic core; `./cloudflare`, `./browser`, `./node` expose runtime adapters | Any JS/TS runtime |
 | [`@aiapp-dsh/dsh-durable-core`](./packages/dsh-durable-core) | Pure durable contracts, `DurableSessionPersistence`, `SessionEventStream`, `ws-protocol`, KV/Clock/Credentials/Bot/Approval stores, `dsh-durable-policy` Cordis plugin, reliability state machines | Any JS/TS runtime |
-| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `adaptCloudflareDurableStorage`, `createDshDurableObjectRuntime`, `createHibernatableSessionBridge`, & `createDshDurableObjectFetchHandler` | Cloudflare Workers / Durable Objects |
+| [`@aiapp-dsh/dsh-durable-cloudflare`](./packages/dsh-durable-cloudflare) | `createDshDurableObjectController`, `createDshDurableObjectRuntime`, `createHibernatableSessionBridge`, & `createDshDurableObjectFetchHandler` | Cloudflare Workers / Durable Objects |
 | [`@aiapp-dsh/dsh-durable-browser`](./packages/dsh-durable-browser) | Web Locks (`acquireBrowserStorageLock`), IndexedDB KV (`createIndexedDbKvHandle`), & reconnecting WebSocket client (`createDurableSessionClient`) | Browser / WebWorker |
-| [`@aiapp-dsh/dsh-durable-node`](./packages/dsh-durable-node) | `createNodeSqliteHandle` (WAL `node:sqlite`), SQLite KV, and `createNodeDurableRuntime` | Node.js (>=22.5) |
+| [`@aiapp-dsh/dsh-durable-node`](./packages/dsh-durable-node) | `createNodeSqliteHandle` (WAL `node:sqlite`), SQLite KV, `createNodeDurableRuntime`, & `createNodeDurableHttpServer` (HTTP + SSE) | Node.js (>=22.5) |
 
 ## Quick Start
 
 ```ts
-import { DurableSessionPersistence } from '@aiapp-dsh/dsh-durable'
-import { createDshDurableObjectRuntime } from '@aiapp-dsh/dsh-durable/cloudflare'
+import { DurableObject } from 'cloudflare:workers'
+import { createDshDurableObjectController } from '@aiapp-dsh/dsh-durable/cloudflare'
 
-const runtime = await createDshDurableObjectRuntime({ state, storage: state.storage })
-// runtime.sessionPersistence instanceof DurableSessionPersistence
-// runtime.policy             -> ctx.durablePolicy (idempotency + toolReplay + reconcilers)
-// runtime.approvals          -> hibernation-safe tool approval ledger
-// runtime.durableHarness     -> submit(), subscribe(), forkSession(), recoverSession()
-// runtime.harness.onAlarm()  -> fires DurableScheduleClock timers on DO alarm()
-// await runtime.hibernate()  -> flushes sessions, drains timers, closes stores cleanly
+export class AgentDurableObject extends DurableObject {
+  private readonly durable = createDshDurableObjectController({ state: this.ctx, storage: this.ctx.storage })
+
+  fetch(request: Request) { return this.durable.fetch(request) }
+  webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) { return this.durable.webSocketMessage(ws, msg) }
+  alarm() { return this.durable.alarm() }
+}
 ```
 
 ## Verification

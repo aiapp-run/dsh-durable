@@ -28,6 +28,10 @@
     "./http-handler": {
       "types": "./dist/http-handler.d.ts",
       "default": "./dist/http-handler.js"
+    },
+    "./controller": {
+      "types": "./dist/controller.d.ts",
+      "default": "./dist/controller.js"
     }
   },
   "dependencies": {

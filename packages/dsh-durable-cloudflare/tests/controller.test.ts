@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import test from 'node:test';
+import type { DurableObjectStorage, WebSocket as CfWebSocket } from '@cloudflare/workers-types';
+import type { DurableSqlHandle, DurableSqlValue } from '@aiapp-dsh/dsh-durable-core';
+import { createDshDurableObjectController } from '../src/controller.ts';
+
+function createTestSql(): DurableSqlHandle & { close(): void } {
+  const db = new DatabaseSync(':memory:');
+  return {
+    sql: {
+      exec<T extends Record<string, DurableSqlValue> = Record<string, DurableSqlValue>>(
+        query: string,
+        ...bindings: unknown[]
+      ) {
+        const stmt = db.prepare(query);
+        const rows = stmt.all(...(bindings as SQLInputValue[])) as T[];
+        return { toArray: () => rows };
+      },
+    },
+    transactionSync<T>(closure: () => T): T {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = closure();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    sync: async () => {},
+    close: () => db.close(),
+  };
+}
+
+test('createDshDurableObjectController supports retryable lazy boot, custom routes, ws/alarm, and hibernate reboot', async () => {
+  const sql = createTestSql();
+  let failBootOnce = true;
+  const kvMap = new Map<string, unknown>();
+
+  const storage = {
+    sql: sql.sql,
+    transactionSync: sql.transactionSync,
+    sync: sql.sync,
+    get: async (k: string) => kvMap.get(k),
+    put: async (k: string, v: unknown) => {
+      kvMap.set(k, v);
+    },
+    delete: async (k: string) => kvMap.delete(k),
+    list: async () => new Map<string, unknown>(),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  } as unknown as DurableObjectStorage;
+
+  const sockets = new Map<CfWebSocket, string[]>();
+  const controller = createDshDurableObjectController({
+    state: {
+      blockConcurrencyWhile: fn => {
+        if (failBootOnce) {
+          failBootOnce = false;
+          return Promise.reject(new Error('transient storage boot failure'));
+        }
+        return fn();
+      },
+      waitUntil: () => {},
+      acceptWebSocket(ws, tags = []) {
+        sockets.set(ws, [...tags]);
+      },
+      getWebSockets(tag) {
+        if (tag === undefined) return [...sockets.keys()];
+        return [...sockets.entries()].filter(([, t]) => t.includes(tag)).map(([ws]) => ws);
+      },
+    },
+    storage,
+    async onCustomFetch(request) {
+      if (new URL(request.url).pathname === '/custom') {
+        return new Response(JSON.stringify({ custom: true }), { status: 200 });
+      }
+      return undefined;
+    },
+  });
+
+  // First boot fails during approvals.open() -> controller resets bootPromise so retry succeeds.
+  await assert.rejects(() => controller.fetch(new Request('https://do.test/health')), /transient storage boot failure/);
+
+  const health = await controller.fetch(new Request('https://do.test/health'));
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+
+  const custom = await controller.fetch(new Request('https://do.test/custom'));
+  assert.deepEqual(await custom.json(), { custom: true });
+
+  // Verify webSocketMessage + alarm dispatch.
+  const sent: unknown[] = [];
+  const fakeWs = {
+    send(data: string) {
+      sent.push(JSON.parse(data));
+    },
+    serializeAttachment() {},
+    deserializeAttachment() {
+      return null;
+    },
+  } as unknown as CfWebSocket;
+  await controller.webSocketMessage(fakeWs, JSON.stringify({ type: 'ping' }));
+  assert.deepEqual(sent, [{ type: 'pong' }]);
+
+  const rt1 = await controller.getRuntime();
+  let fired = 0;
+  rt1.clock.createTimer(() => {
+    fired += 1;
+  }, 10);
+  await controller.alarm();
+  assert.equal(fired, 1);
+
+  // Hibernate, then verify next fetch cleanly re-boots a fresh runtime.
+  await controller.hibernate();
+  const rt2 = await controller.getRuntime();
+  assert.notEqual(rt1, rt2);
+
+  await controller.hibernate();
+  sql.close();
+});

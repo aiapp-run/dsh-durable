@@ -267,7 +267,7 @@ export function createDshDurableObjectFetchHandler(
       if (segments.length === 3 && segments[2] === 'ws') {
         if (method !== 'GET') return jsonResponse(405, { error: 'method_not_allowed' });
         const upgrade = request.headers.get('upgrade');
-        if (upgrade === null || upgrade.toLowerCase() !== 'websocket') {
+        if (upgrade === null || upgrade.trim().toLowerCase() !== 'websocket') {
           return jsonResponse(426, { error: 'upgrade_required' });
         }
         if (websocketBridge === undefined) {

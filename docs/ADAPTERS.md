@@ -16,12 +16,12 @@ Pair with `DshDurableObjectHarness` (or `createDshDurableObjectRuntime` for full
 3. Call `runtime.hibernate({ keepWakeup })` (or `harness.confirmWakeup()` + `harness.flush()`) before yielding to hibernation when timers/pending work exist.
 4. Call `harness.flush()` on graceful shutdown (`createDshDurableObjectRuntime` wires `onFlush` to `sessionPersistence.flush()`).
 5. When `state.acceptWebSocket` and `state.getWebSockets` are present on `state`, `createDshDurableObjectRuntime` exposes `runtime.websocketBridge` (`createHibernatableSessionBridge`) wired to `runtime.durableHarness` and `runtime.durableHarness.events` (`SessionEventStream`).
-6. Pair `runtime` with `createDshDurableObjectFetchHandler({ runtime })` to serve `/health`, `GET/POST /sessions`, `/sessions/:id`, `/sessions/:id/ws` (WebSocket upgrade with `?afterSeq=`), `/sessions/:id/fork`, and `/sessions/:id/recover`.
+6. Pair `runtime` with `createDshDurableObjectFetchHandler({ runtime })` (or use `createDshDurableObjectController({ state, storage })` as a single drop-in DO controller) to serve `/health`, `GET/POST /sessions`, `/sessions/:id`, `/sessions/:id/ws` (WebSocket upgrade with `?afterSeq=`), `/sessions/:id/fork`, and `/sessions/:id/recover`.
 7. When bundling for Cloudflare Workers / `workerd`, enable `nodejs_compat` (`compatibility_flags = ["nodejs_compat"]`) because upstream `@deepseek-ai/dsh-session` imports `node:path`.
 
 ## Node SQLite (`@aiapp-dsh/dsh-durable-node`)
 
-`createNodeSqliteHandle({ filename, wal, busyTimeoutMs })` wraps Node's built-in `node:sqlite` (`DatabaseSync`) with WAL mode, `busy_timeout`, `BEGIN IMMEDIATE` transactions, and `PRAGMA wal_checkpoint(PASSIVE)` on `sync()`. `createNodeDurableRuntime({ filename })` wires the full Cordis runtime (`Storage`, `DurableSessionPersistence`, `DurableCredentials` over `createNodeSqliteKvHandle`, `DurablePolicyService`, `DurableToolApprovalLedger`, and `DurableScheduleClock`).
+`createNodeSqliteHandle({ filename, wal, busyTimeoutMs })` wraps Node's built-in `node:sqlite` (`DatabaseSync`) with WAL mode, `busy_timeout`, `BEGIN IMMEDIATE` transactions, and `PRAGMA wal_checkpoint(PASSIVE)` on `sync()`. `createNodeDurableRuntime({ filename })` wires the full Cordis runtime (`Storage`, `DurableSessionPersistence`, `DurableCredentials` over `createNodeSqliteKvHandle`, `DurablePolicyService`, `DurableToolApprovalLedger`, and `DurableScheduleClock`), and `createNodeDurableHttpServer({ runtime })` exposes the REST + live SSE (`/sessions/:id/events`) control plane.
 
 ## Browser (`@aiapp-dsh/dsh-durable-browser`)
 

@@ -20,6 +20,10 @@
     "./node-runtime": {
       "types": "./dist/node-runtime.d.ts",
       "default": "./dist/node-runtime.js"
+    },
+    "./http-server": {
+      "types": "./dist/http-server.d.ts",
+      "default": "./dist/http-server.js"
     }
   },
   "dependencies": {

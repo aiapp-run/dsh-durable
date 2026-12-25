@@ -46,6 +46,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
     assert.equal(typeof mod.adaptCloudflareDurableStorage, 'function');
     assert.equal(typeof mod.createHibernatableSessionBridge, 'function');
     assert.equal(typeof mod.createDshDurableObjectFetchHandler, 'function');
+    assert.equal(typeof mod.createDshDurableObjectController, 'function');
   }
 
   for (const mod of [browserPkg, distBrowser]) {
@@ -57,6 +58,7 @@ test('@aiapp-dsh/dsh-durable exports core and runtime subpaths with strict isola
   for (const mod of [nodePkg, distNode]) {
     assert.equal(typeof mod.createNodeSqliteHandle, 'function');
     assert.equal(typeof mod.createNodeDurableRuntime, 'function');
+    assert.equal(typeof mod.createNodeDurableHttpServer, 'function');
   }
 });
 
