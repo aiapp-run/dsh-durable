@@ -1,6 +1,6 @@
 # dsh-durable
 
-Runtime-agnostic durable execution kernel, session event persistence, idempotency & tool-replay safety policy, and host adapters for `@deepseek-ai/dsh` (`0.3.0-rc.2`).
+Runtime-agnostic durable execution kernel, session event persistence, idempotency & tool-replay safety policy, and host adapters for `@deepseek-ai/dsh` (`0.4.0-alpha.2`).
 
 ## Why `dsh-durable`?
 

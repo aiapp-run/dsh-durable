@@ -251,7 +251,7 @@ export function createDurableHarness(deps: DurableHarnessDeps): DurableHarness {
         parentSource: {
           sessionId: input.sourceSessionId,
           endSeq: SessionLogOffset(inheritedEventCount),
-          events: seedEvents,
+          continuation: closers,
         },
       });
       try {

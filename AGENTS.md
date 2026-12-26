@@ -25,7 +25,7 @@
   - **ZERO** `cloudflare:*` or `@cloudflare/*` imports.
   - **ZERO** `node:*` imports or `Buffer` usage.
   - **ZERO** `window`, `document`, or `navigator` DOM/browser globals.
-- `packages/dsh-durable-core` MUST stay 100% compatible with official `@deepseek-ai/dsh@0.3.0-rc.2` (`@deepseek-ai/cordis`, `@deepseek-ai/dsh-storage`, `@deepseek-ai/dsh-session-persistence`, `@deepseek-ai/dsh-tools`, pure YAML-serializable `apply(ctx, config)`). Never create a parallel Agent loop.
+- `packages/dsh-durable-core` MUST stay 100% compatible with official `@deepseek-ai/dsh@0.4.0-alpha.2` (`@deepseek-ai/cordis`, `@deepseek-ai/dsh-storage`, `@deepseek-ai/dsh-session-persistence`, `@deepseek-ai/dsh-tools`, pure YAML-serializable `apply(ctx, config)`). Never create a parallel Agent loop.
 - Never push to remote unless explicitly requested by the user.
 
 ## Verification

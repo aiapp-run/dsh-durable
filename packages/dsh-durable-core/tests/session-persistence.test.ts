@@ -169,20 +169,38 @@ test('DurableSessionPersistence: seeded fork, duplicate create, not-found, and u
   const persistence = new DurableSessionPersistence(ctx, sql);
 
   await assert.rejects(() => persistence.open(SessionId('missing'), 'read'), SessionPersistenceNotFoundError);
+  assert.deepEqual(persistence.capabilities(), { delete: true });
 
-  const seedEvents = [makeTurnStart(0, 1), makeStepStart(1, 1, 1)];
+  const parentHandle = await persistence.create(makeHeader('parent-1'));
+  await parentHandle.append([makeTurnStart(0, 1), makeStepStart(1, 1, 1)]);
+  await parentHandle.close();
+
   const forked = await persistence.create(makeHeader('fork-1', { isSeeded: true, origin: 'side' }), {
     inheritedEventCount: 2 as never,
     parentSource: {
       sessionId: SessionId('parent-1'),
       endSeq: 2 as never,
-      events: seedEvents,
+      continuation: [],
     },
   });
   assert.equal(forked.inheritedEventCount, 2);
   const readFork = await forked.read();
   assert.equal(readFork.events.length, 2);
   await forked.close();
+
+  const reservation = await persistence.reserveDeletion(SessionId('fork-1'));
+  await reservation.delete();
+  assert.equal(await persistence.stat(SessionId('fork-1')), undefined);
+
+  const forkedAgain = await persistence.create(makeHeader('fork-1', { isSeeded: true, origin: 'side' }), {
+    inheritedEventCount: 2 as never,
+    parentSource: {
+      sessionId: SessionId('parent-1'),
+      endSeq: 2 as never,
+      continuation: [],
+    },
+  });
+  await forkedAgain.close();
 
   await assert.rejects(() => persistence.create(makeHeader('fork-1')), SessionAlreadyExistsError);
   await assert.rejects(
@@ -196,7 +214,7 @@ test('DurableSessionPersistence: seeded fork, duplicate create, not-found, and u
         parentSource: {
           sessionId: SessionId('parent-1'),
           endSeq: 99 as never,
-          events: [makeTurnStart(0, 1)],
+          continuation: [],
         },
       }),
     RangeError,
@@ -208,7 +226,7 @@ test('DurableSessionPersistence: seeded fork, duplicate create, not-found, and u
         parentSource: {
           sessionId: SessionId('parent-1'),
           endSeq: 1 as never,
-          events: [makeTurnStart(0, 1)],
+          continuation: [],
         },
       }),
     RangeError,

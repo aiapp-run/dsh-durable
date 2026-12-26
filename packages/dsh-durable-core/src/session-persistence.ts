@@ -18,14 +18,17 @@ import {
   materializeCreateHeader,
   validateStoredEvents,
   type SessionAccess,
+  type SessionDeletionReservation,
   type SessionHandle,
   type SessionHandleAppendOptions,
   type SessionHandleFlushOptions,
   type SessionHandleReadOptions,
   type SessionHandleReadResult,
+  type SessionPersistenceCapabilities,
   type SessionPersistenceCreateOptions,
   type SessionPersistenceListOptions,
   type SessionPersistenceOpenOptions,
+  type SessionPersistenceReserveDeletionOptions,
   type SessionPersistenceSnapshot,
   type SessionPersistenceStatOptions,
 } from '@deepseek-ai/dsh-session-persistence';
@@ -144,6 +147,25 @@ function toSnapshot(instanceId: string, row: SessionRow): SessionPersistenceSnap
   };
 }
 
+function parseStoredEventRow(
+  sessionId: SessionIdType,
+  row: { readonly seq: number; readonly event_json: string },
+): SessionEvent {
+  let decoded: unknown;
+  try {
+    decoded = parseSafeJson(row.event_json);
+  } catch (cause) {
+    if (cause instanceof SafeJsonError) {
+      throw new SessionPersistenceCorruptionError(
+        `stored session "${sessionId}" event seq ${row.seq} failed JSON decoding`,
+        { cause },
+      );
+    }
+    throw cause;
+  }
+  return decoded as SessionEvent;
+}
+
 /**
  * SQLite-backed implementation of `@deepseek-ai/dsh-session-persistence` (`ctx.sessionPersistence`).
  * Stores immutable session headers and contiguous append-only event logs in a {@link DurableSqlHandle}.
@@ -225,16 +247,38 @@ export class DurableSessionPersistence extends SessionPersistence {
     }
     const inheritedEventCount = SessionLogOffset(inheritedCountRaw);
 
-    const seedEvents = options?.parentSource ? materializeAppendBatch(options.parentSource.events) : [];
-    if (seedEvents.length > 0) {
-      assertContiguous(materialized.id, seedEvents, 0);
-    }
+    let seedEvents: SessionEvent[] = [];
     if (options?.parentSource) {
-      const { endSeq } = options.parentSource;
-      if (!Number.isSafeInteger(endSeq) || endSeq < 0 || endSeq > seedEvents.length) {
+      const { sessionId: parentId, endSeq, continuation } = options.parentSource;
+      if (!Number.isSafeInteger(endSeq) || endSeq < 0) {
+        throw new RangeError(`parentSource.endSeq (${String(endSeq)}) must be a non-negative safe integer`);
+      }
+      const parentRow = this.storage.sql
+        .exec<{ event_count: number }>('SELECT event_count FROM dsh_durable_sessions WHERE id = ?', parentId)
+        .toArray()[0];
+      if (parentRow === undefined) {
+        throw new SessionPersistenceNotFoundError(parentId);
+      }
+      if (endSeq > parentRow.event_count) {
         throw new RangeError(
-          `parentSource.endSeq (${String(endSeq)}) must be a non-negative safe integer <= seedEvents.length (${seedEvents.length})`,
+          `parentSource.endSeq (${String(endSeq)}) exceeds parent "${parentId}" event_count (${parentRow.event_count})`,
         );
+      }
+      const parentRows =
+        endSeq === 0
+          ? []
+          : this.storage.sql
+              .exec<{ seq: number; event_json: string }>(
+                'SELECT seq, event_json FROM dsh_durable_session_events WHERE session_id = ? AND seq < ? ORDER BY seq ASC',
+                parentId,
+                endSeq,
+              )
+              .toArray();
+      const parentEvents: SessionEvent[] = parentRows.map(row => parseStoredEventRow(parentId, row));
+      const continuationEvents = materializeAppendBatch(continuation);
+      seedEvents = [...parentEvents, ...continuationEvents];
+      if (seedEvents.length > 0) {
+        assertContiguous(materialized.id, seedEvents, 0);
       }
     }
     if (materialized.isSeeded && inheritedEventCount > seedEvents.length) {
@@ -372,6 +416,64 @@ export class DurableSessionPersistence extends SessionPersistence {
    * Delete a session header and all of its stored events atomically.
    * Throws {@link SessionAlreadyOwnedError} if a write handle is currently open.
    */
+  capabilities(): SessionPersistenceCapabilities {
+    return { delete: true };
+  }
+
+  async reserveDeletion(
+    id: SessionId,
+    options?: SessionPersistenceReserveDeletionOptions,
+  ): Promise<SessionDeletionReservation> {
+    throwIfAborted(options?.signal);
+    if (this.writeOwners.has(id)) {
+      throw new SessionAlreadyOwnedError(id);
+    }
+    const token = Symbol('delete-reservation');
+    this.writeOwners.set(id, token);
+    let settled = false;
+
+    const releaseOwnership = (): void => {
+      if (this.writeOwners.get(id) === token) {
+        this.writeOwners.delete(id);
+      }
+    };
+
+    const release = async (): Promise<void> => {
+      if (settled) return;
+      settled = true;
+      releaseOwnership();
+    };
+
+    return {
+      delete: async (): Promise<void> => {
+        if (settled) {
+          throw new Error(`Deletion reservation for session "${id}" is already released or deleted`);
+        }
+        settled = true;
+        try {
+          const existed = this.storage.transactionSync(() => {
+            const row = this.storage.sql
+              .exec<{ id: string }>('SELECT id FROM dsh_durable_sessions WHERE id = ?', id)
+              .toArray()[0];
+            if (row === undefined) {
+              return false;
+            }
+            this.storage.sql.exec('DELETE FROM dsh_durable_session_events WHERE session_id = ?', id);
+            this.storage.sql.exec('DELETE FROM dsh_durable_sessions WHERE id = ?', id);
+            return true;
+          });
+          if (existed) {
+            await this.storage.sync();
+          }
+        } finally {
+          releaseOwnership();
+        }
+      },
+      release,
+      [Symbol.asyncDispose]: release,
+    };
+  }
+
   async deleteSession(id: SessionId): Promise<boolean> {
     if (this.writeOwners.has(id)) {
       throw new SessionAlreadyOwnedError(id);
